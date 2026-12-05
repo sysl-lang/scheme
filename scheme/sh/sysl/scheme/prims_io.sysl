@@ -17,13 +17,13 @@ import sysl.time.{monotonic, now}
 impl Interp
     // The value of a parameter object.
     param_value(self, p: Value) -> Value = p match
-        Ref(h) -> self.heap.obj(h) match
+        Ref(h) -> (*h) match
             Param(v, _) -> v
             else p
         else p
 
     // The output port an optional argument at `a[i]` names, or the current one.
-    private out_port(*self, a: []const Value, i: usize, who: string) -> Result[u32, Value]
+    private out_port(*self, a: []const Value, i: usize, who: string) -> Result[*Obj, Value]
         val p = if a.len > i then a[i] else self.param_value(self.cur_out)
 
         p match
@@ -32,7 +32,7 @@ impl Interp
                 else Err(self.bad(who, "an output port", p))
             else Err(self.bad(who, "an output port", p))
 
-    private in_port(*self, a: []const Value, i: usize, who: string) -> Result[u32, Value]
+    private in_port(*self, a: []const Value, i: usize, who: string) -> Result[*Obj, Value]
         val p = if a.len > i then a[i] else self.param_value(self.cur_in)
         val h = p match
             Ref(h) -> h
@@ -54,7 +54,7 @@ impl Interp
         Ok(h)
 
     // Appends `bytes` to the output port `h`.
-    port_write(*self, h: u32, bytes: []const u8)
+    port_write(*self, h: *Obj, bytes: []const u8)
         self.heap.obj(h) match
             OutPort(b, console, _, _) ->
                 b.extend(bytes)
@@ -99,7 +99,7 @@ impl Interp
         Ok(Unspec)
 
     // The next code point of the input port `h`, consumed if `take`.
-    private next_char(*self, h: u32, take: bool) -> Value
+    private next_char(*self, h: *Obj, take: bool) -> Value
         self.heap.obj(h) match
             InPort(cs, pos, open) ->
                 if pos >= cs.len() then return Eof
@@ -335,7 +335,7 @@ impl Interp
         else 0
 
     // The binary input port an optional argument at `a[i]` names.
-    private bin_in(*self, a: []const Value, i: usize, who: string) -> Result[u32, Value]
+    private bin_in(*self, a: []const Value, i: usize, who: string) -> Result[*Obj, Value]
         val p = if a.len > i then a[i] else self.param_value(self.cur_in)
 
         p match
@@ -354,7 +354,7 @@ impl Interp
             else Err(self.bad(who, "a binary output port", p))
 
     // The next byte of the binary input port `h`, consumed if `take`.
-    private next_byte(*self, h: u32, take: bool) -> Value
+    private next_byte(*self, h: *Obj, take: bool) -> Value
         self.heap.obj(h) match
             BinIn(b, pos, open) ->
                 if pos >= b.len() then return Eof

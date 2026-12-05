@@ -391,8 +391,8 @@ impl Interp
         Pair(h) ->
             if !self.has_alias(v, 0) then return v
 
-            val a = self.strip(self.heap.cars[usize(h)])
-            val d = self.strip(self.heap.cdrs[usize(h)])
+            val a = self.strip(h.car)
+            val d = self.strip(h.cdr)
 
             self.cons(a, d)
         Ref(h) ->
@@ -413,7 +413,7 @@ impl Interp
 
         v match
             Sym(id) -> self.syms[usize(id)].alias
-            Pair(h) -> self.has_alias(self.heap.cars[usize(h)], depth + 1) || self.has_alias(self.heap.cdrs[usize(h)], depth + 1)
+            Pair(h) -> self.has_alias(h.car, depth + 1) || self.has_alias(h.cdr, depth + 1)
             Ref(h) ->
                 self.heap.obj(h) match
                     Vec(items) ->

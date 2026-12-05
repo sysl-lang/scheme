@@ -8,10 +8,10 @@ module sh.sysl.scheme
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 
-// The handle of a pair or vector as one key: the space in the top bit.
+// A pair or object as one key: its address.
 private key_of(v: Value) -> Option[u64] = v match
-    Pair(h) -> Some(u64(h))
-    Ref(h) -> Some(u64(h) | (u64(1) << 40))
+    Pair(h) -> Some(u64(usize(h)))
+    Ref(h) -> Some(u64(usize(h)))
     else None
 
 struct Printer
@@ -101,8 +101,8 @@ impl Interp
 
         v match
             Pair(h) ->
-                out.push(self.heap.cdrs[usize(h)])
-                out.push(self.heap.cars[usize(h)])
+                out.push(h.cdr)
+                out.push(h.car)
             Ref(h) ->
                 self.heap.obj(h) match
                     Vec(items) -> for it in items do out.push(it)
@@ -221,7 +221,7 @@ impl Interp
         emit(p, ")")
     end print_list
 
-    private print_obj(self, p: *Printer, h: u32)
+    private print_obj(self, p: *Printer, h: *Obj)
         self.heap.obj(h) match
             Str(cs) ->
                 if !p.write
@@ -308,9 +308,7 @@ impl Interp
             InPort(_, _, _) -> emit(p, "#<input-port>")
             OutPort(_, _, _, _) -> emit(p, "#<output-port>")
             BinIn(_, _, _) -> emit(p, "#<binary-input-port>")
-            BinOut(_, _) -> emit(p, "#<binary-output-port>")
-            Free(_) -> emit(p, "#<free>")
-    end print_obj
+            BinOut(_, _) -> emit(p, "#<binary-output-port>")    end print_obj
 end Interp
 
 private emit(p: *Printer, s: string) = p.out.extend(s.bytes)

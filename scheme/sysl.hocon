@@ -18,3 +18,8 @@ requires {
   heap = true
   os   = true
 }
+
+// **`gc`**, the tracing collector the Scheme heap is.
+dependencies {
+  gc { git = "github.com/sysl-lang/gc", version = "0.5.0" }
+}

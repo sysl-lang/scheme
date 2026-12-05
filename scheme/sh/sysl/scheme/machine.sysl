@@ -24,16 +24,16 @@ import sysl.buf.{Buf, buf}
 
 enum Frame
     // Choose a branch of the `NIf` `n`.
-    FIf(n: &Node, env: u32)
+    FIf(n: &Node, env: *Obj)
     // Run part `i` of the `NSeq` `n` next.
-    FSeq(n: &Node, i: u32, env: u32)
+    FSeq(n: &Node, i: u32, env: *Obj)
     // The value of operand `i` of the call or `let` `n` arrives; operands go from `base` of the
     // value stack.
-    FArg(n: &Node, i: u32, env: u32, base: u32)
-    FSetLocal(depth: u32, idx: u32, env: u32)
+    FArg(n: &Node, i: u32, env: *Obj, base: u32)
+    FSetLocal(depth: u32, idx: u32, env: *Obj)
     FSetGlobal(cell: u32, define: bool)
-    FAnd(n: &Node, i: u32, env: u32)
-    FOr(n: &Node, i: u32, env: u32)
+    FAnd(n: &Node, i: u32, env: *Obj)
+    FOr(n: &Node, i: u32, env: *Obj)
     // Put the handler list back.
     FHandlers(h: Value)
     // A handler returned from a non-continuable `raise` of `obj`.
@@ -84,7 +84,7 @@ impl Interp
         self.frames.clear()
         self.vals.clear()
         self.node = n
-        self.env = NONE
+        self.env = null
         self.returning = false
         self.winders = Nil
         self.handlers = Nil
@@ -97,7 +97,7 @@ impl Interp
         self.vals.clear()
         self.frames.push(FLoad(forms))
         self.acc= Unspec
-        self.env = NONE
+        self.env = null
         self.returning = true
         self.winders = Nil
         self.handlers = Nil
@@ -105,7 +105,7 @@ impl Interp
 
     private run(*self) -> Result[Value, Value]
         loop
-            if self.heap.since_gc >= self.heap.threshold then self.collect()
+            if self.collect_due() then self.collect()
 
             if self.exit_code.is_some()
                 self.frames.clear()
@@ -142,32 +142,32 @@ impl Interp
     private error_value(*self, msg: string, irr: []const Value) -> Value = self.error_obj(msg, irr)
 
     // The variable at `depth`, `idx` from `env`.
-    private local(self, env: u32, depth: u32, idx: u32) -> Value
+    private local(self, env: *Obj, depth: u32, idx: u32) -> Value
         var e = env
 
         for _ in 0..<depth
-            e = self.heap.objs[usize(e)] match
+            e = (*e) match
                 Env(_, p) -> p
-                else NONE
+                else null
 
-        self.heap.objs[usize(e)] match
+        (*e) match
             Env(slots, _) -> slots[usize(idx)]
             else Undef
 
-    private set_local(*self, env: u32, depth: u32, idx: u32, v: Value)
+    private set_local(*self, env: *Obj, depth: u32, idx: u32, v: Value)
         var e = env
 
         for _ in 0..<depth
-            e = self.heap.objs[usize(e)] match
+            e = (*e) match
                 Env(_, p) -> p
-                else NONE
+                else null
 
-        self.heap.objs[usize(e)] match
+        (*e) match
             Env(slots, _) -> slots[usize(idx)] = v
             else ()
 
     // The value of a simple node.
-    private simple(*self, n: &Node, env: u32) -> Result[Value, Value]
+    private simple(*self, n: &Node, env: *Obj) -> Result[Value, Value]
         n match
             NConst(v) -> Ok(v)
             NLocal(d, i) ->
@@ -232,7 +232,7 @@ impl Interp
 
     // Operand `i` onwards of the call or `let` `n` (0 is the operator): the simple ones pushed at
     // once, the first that is not evaluated under a frame; once all are in, the call is made.
-    private operands(*self, n: &Node, from: u32, env: u32, base: u32) -> Result[unit, Value]
+    private operands(*self, n: &Node, from: u32, env: *Obj, base: u32) -> Result[unit, Value]
         val (f, args): (&Node, Buf[&Node]) = n match
             NCall(f, args) -> (f, args)
             NLet(_, args) -> (NConst(Unspec), args)
@@ -257,7 +257,7 @@ impl Interp
     end operands
 
     // A frame for `lam` from the values at `base + 1` onwards, around `parent`, and its body next.
-    private enter(*self, lam: &Lambda, base: u32, parent: u32) -> Result[unit, Value]
+    private enter(*self, lam: &Lambda, base: u32, parent: *Obj) -> Result[unit, Value]
         val n = self.vals.len() - usize(base) - 1
         val nreq = usize(lam.nreq)
 
@@ -288,7 +288,7 @@ impl Interp
 
         val e = self.heap.alloc(Env(slots, parent)) match
             Ref(h) -> h
-            else NONE
+            else null
 
         self.node = lam.body
         self.env = e
@@ -474,7 +474,7 @@ impl Interp
                 Err(msg) -> return Err(self.error_value(msg, []))
 
             self.node = node
-            self.env = NONE
+            self.env = null
             self.returning = false
             return Ok(())
 
@@ -706,7 +706,7 @@ impl Interp
                     Err(msg) -> return Err(self.error_value(msg, []))
 
                 self.node = node
-                self.env = NONE
+                self.env = null
                 self.returning = false
 
         Ok(())

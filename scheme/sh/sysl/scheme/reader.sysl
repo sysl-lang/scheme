@@ -354,16 +354,16 @@ impl Interp
 
             x match
                 Pair(h) ->
-                    if seen.get(u64(h)).is_none()
-                        seen.put(u64(h), true)
+                    if seen.get(u64(usize(h))).is_none()
+                        seen.put(u64(usize(h)), true)
 
-                        if self.heap.cars[usize(h)] == ph then self.heap.cars[usize(h)] = whole else todo.push(self.heap.cars[usize(h)])
-                        if self.heap.cdrs[usize(h)] == ph then self.heap.cdrs[usize(h)] = whole else todo.push(self.heap.cdrs[usize(h)])
+                        if h.car == ph then h.car = whole else todo.push(h.car)
+                        if h.cdr == ph then h.cdr = whole else todo.push(h.cdr)
                 Ref(h) ->
                     self.heap.obj(h) match
                         Vec(items) ->
-                            if seen.get(u64(h) | (u64(1) << 40)).is_none()
-                                seen.put(u64(h) | (u64(1) << 40), true)
+                            if seen.get(u64(usize(h))).is_none()
+                                seen.put(u64(usize(h)), true)
 
                                 for i in 0..<items.len()
                                     if items[i] == ph then items[i] = whole else todo.push(items[i])

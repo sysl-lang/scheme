@@ -18,7 +18,7 @@ struct SymInfo
     alias: bool
 
 struct Interp
-    heap: Heap
+    heap: &HeapBox
     syms: Buf[SymInfo]
     sym_ids: Map[string, u32]
 
@@ -43,7 +43,7 @@ struct Interp
     frames: Buf[Frame]
     vals: Buf[Value]
     node: &Node
-    env: u32
+    env: *Obj
     // The value register: what a node evaluated to, arriving at the top frame.
     acc: Value
     returning: bool
@@ -111,21 +111,21 @@ impl Interp
     cons(*self, a: Value, d: Value) -> Value = self.heap.cons(a, d)
 
     car(self, v: Value) -> Value = v match
-        Pair(h) -> self.heap.cars[usize(h)]
+        Pair(h) -> h.car
         else Unspec
 
     cdr(self, v: Value) -> Value = v match
-        Pair(h) -> self.heap.cdrs[usize(h)]
+        Pair(h) -> h.cdr
         else Unspec
 
     set_car(*self, v: Value, x: Value)
         v match
-            Pair(h) -> self.heap.cars[usize(h)] = x
+            Pair(h) -> h.car = x
             else ()
 
     set_cdr(*self, v: Value, x: Value)
         v match
-            Pair(h) -> self.heap.cdrs[usize(h)] = x
+            Pair(h) -> h.cdr = x
             else ()
 
     // The elements of a proper list, or `None` for anything else (a circular list included).
@@ -139,8 +139,8 @@ impl Interp
             p match
                 Nil -> return Some(out)
                 Pair(h) ->
-                    out.push(self.heap.cars[usize(h)])
-                    p = self.heap.cdrs[usize(h)]
+                    out.push(h.car)
+                    p = h.cdr
                     n += 1
 
                     if n % 2 == 0

@@ -4,22 +4,20 @@ module sh.sysl.scheme
 // The collector: the cycles Scheme makes are reclaimed, what is live survives collections that run
 // in the middle of evaluation, and freed slots are used again.
 
-// The live pairs and objects after a collection, once `src` has run.
-private live_after(it: *Interp, src: string) -> usize
+// The live objects after a collection, once `src` has run.
+private live_after(it: &Interp, src: string) -> usize
     it.run_text(src) match
         Ok(_) -> ()
         Err(e) -> panic(e)
 
-    val live = it.collect()
+    it.collect().1
 
-    live.0 + live.1
-
-// How far the heap grew past `base` once `src` ran and a collection followed.
+// How many more objects are live once `src` ran and a collection followed than before it.
 private growth(src: string) -> long
-    var it = new_interp(false)
-    val base = live_after(&it, "#t")
+    val it = new_interp(false)
+    val base = live_after(it, "#t")
 
-    long(live_after(&it, src)) - long(base)
+    long(live_after(it, src)) - long(base)
 
 @test
 gcc_closures_stored_in_their_own_environment_are_reclaimed()
@@ -40,9 +38,9 @@ gcc_self_referencing_vectors_records_and_continuations_are_reclaimed()
 @test
 gcc_what_a_program_still_holds_is_kept()
     // A global holding a ring keeps it, through every collection the loop after it makes.
-    var it = new_interp(false)
-    val base = live_after(&it, "#t")
-    val held = live_after(&it, "(define keep (let ((l (list 1 2 3))) (set-cdr! (cddr l) l) l)) (let loop ((i 0)) (if (< i 300000) (begin (cons i i) (loop (+ i 1)))))")
+    val it = new_interp(false)
+    val base = live_after(it, "#t")
+    val held = live_after(it, "(define keep (let ((l (list 1 2 3))) (set-cdr! (cddr l) l) l)) (let loop ((i 0)) (if (< i 300000) (begin (cons i i) (loop (+ i 1)))))")
 
     assert(held >= base + 3, "the ring held by a global was collected")
     assert_eq(ev("(define keep (let ((l (list 1 2 3))) (set-cdr! (cddr l) l) l)) (let loop ((i 0)) (if (< i 300000) (begin (cons i i) (loop (+ i 1))))) (list (car keep) (cadddr keep))"), "(1 1)")
@@ -57,17 +55,24 @@ gcc_collections_in_the_middle_of_evaluation_keep_every_live_value()
     assert_eq(ran("(dynamic-wind (lambda () #f) (lambda () (let loop ((i 0)) (if (< i 300000) (begin (cons i i) (loop (+ i 1)))))) (lambda () (display (list 'after (make-string 2 #\\z)))))"), "(after zz)")
 
 @test
-gcc_freed_slots_are_used_again()
-    var it = new_interp(false)
+gcc_freed_storage_is_used_again()
+    val it = new_interp(false)
 
-    live_after(&it, "(let loop ((i 0)) (if (< i 300000) (begin (vector i) (cons i i) (loop (+ i 1)))))")
+    live_after(it, "(let loop ((i 0)) (if (< i 300000) (begin (vector i) (cons i i) (loop (+ i 1)))))")
 
-    val pairs = it.heap.cars.len()
-    val objs = it.heap.objs.len()
+    val cap = it.heap.capacity()
 
-    live_after(&it, "(let loop ((i 0)) (if (< i 3000000) (begin (vector i) (cons i i) (loop (+ i 1)))))")
+    live_after(it, "(let loop ((i 0)) (if (< i 3000000) (begin (vector i) (cons i i) (loop (+ i 1)))))")
 
-    // Ten times the allocation, and the spaces did not grow ten times.
-    assert(it.heap.cars.len() <= pairs * 2, "the pair space kept growing")
-    assert(it.heap.objs.len() <= objs * 2, "the object space kept growing")
+    // Ten times the allocation, and the heap did not grow ten times.
+    assert(it.heap.capacity() <= cap * 2, "the heap kept growing")
     assert(it.heap.collections > 10, "the collector did not run")
+
+@test
+gcc_the_heap_grows_past_its_first_block_and_keeps_everything()
+    val it = new_interp(false)
+
+    // Two million live pairs: well past the first block, which holds about twenty thousand.
+    assert_eq(live_after(it, "(define keep (let loop ((i 0) (acc '())) (if (= i 2000000) acc (loop (+ i 1) (cons i acc)))))") > 2_000_000, true)
+    assert(it.heap.block_count() > 1, "the heap never grew")
+    assert_eq(ran("(define l (let loop ((i 0) (acc '())) (if (= i 2000000) acc (loop (+ i 1) (cons i acc))))) (display (apply + l))"), "1999999000000")

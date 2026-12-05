@@ -2,7 +2,7 @@
 ;; million circular lists, a million letrec rings of mutually recursive procedures. After each, a
 ;; collection must bring the heap back to what it held before.
 
-(define (live) (let ((l (%collect))) (+ (car l) (cadr l))))
+(define (live) (cadr (%collect)))
 
 (define base (live))
 

@@ -4,11 +4,11 @@ module sh.sysl.scheme
 //
 // **A `Value` is one small word-pair with no counted payload**: the immediates (the empty list,
 // booleans, fixnums, flonums, characters, symbols, primitives) are held in it, and everything with
-// identity or mutable state is a handle into the interpreter's own heap — `Pair(h)` into the pair
-// space, `Ref(h)` into the object space. Copying a `Value` therefore takes no count, and the heap's
-// collector, not sysl's counts, decides when a Scheme object dies: a closure stored in its own
-// environment, a `letrec` of procedures that name each other and a list closed on itself with
-// `set-cdr!` are ordinary garbage to it (`gc.sysl`).
+// identity or mutable state is a pointer to an object of the interpreter's traced heap — a
+// `PairCell` or an `Obj`. Copying a `Value` therefore takes no count, and the collector, not sysl's
+// counts, decides when a Scheme object dies: a closure stored in its own environment, a `letrec` of
+// procedures that name each other and a list closed on itself with `set-cdr!` are ordinary garbage to
+// it (`gc.sysl`).
 
 import sysl.buf.{Buf, buf}
 import sysl.math.bigint.BigInt
@@ -39,10 +39,10 @@ enum Value derives Eq
     Sym(id: u32)
     // A primitive procedure, as its index in the primitive table.
     Prim(id: u32)
-    // A pair in the pair space.
-    Pair(h: u32)
-    // Any other object, in the object space.
-    Ref(h: u32)
+    // A pair: a collected object.
+    Pair(p: *PairCell)
+    // Any other object with identity: a collected object.
+    Ref(p: *Obj)
 
 // A compiled `lambda`: its required parameter count, whether it takes a rest list, how many slots
 // its frame has (the parameters, then the body's internal definitions), and its body.
@@ -64,10 +64,14 @@ val RP_TEST: u8 = 1
 val RP_GET: u8 = 2
 val RP_SET: u8 = 3
 
-// An object with identity, other than a pair.
+// A pair: the payload of a collected object of `pair_kind` (`gc.sysl`).
+struct PairCell
+    car: Value
+    cdr: Value
+
+// An object with identity, other than a pair: the payload of a collected object of `obj_kind`. Its
+// counted fields (buffers, strings, compiled code) are let go of when the collector frees it.
 enum Obj
-    // A slot on the free list.
-    Free(next: u32)
     // A mutable string of code points.
     Str(cs: Buf[u32])
     Vec(items: Buf[Value])
@@ -76,9 +80,9 @@ enum Obj
     Big(n: BigInt)
     // An exact rational that is not an integer.
     Rat(r: Rational)
-    Closure(lam: &Lambda, env: u32)
-    // A frame of variables and the frame around it (`NONE` at the outermost).
-    Env(slots: Buf[Value], parent: u32)
+    Closure(lam: &Lambda, env: *Obj)
+    // A frame of variables and the frame around it (null at the outermost).
+    Env(slots: Buf[Value], parent: *Obj)
     // A captured continuation: the machine's frames and value stack, and the dynamic state.
     Cont(frames: Buf[Frame], vals: Buf[Value], winders: Value, handlers: Value)
     // More or fewer than one value, as `values` answers them.
@@ -91,9 +95,9 @@ enum Obj
     Param(v: Value, conv: Value)
     // A record type: its name and field names.
     RecType(name: Value, fields: Buf[u32])
-    Record(rtd: u32, fields: Buf[Value])
+    Record(rtd: *Obj, fields: Buf[Value])
     // A constructor, predicate, accessor or modifier of a record type.
-    RecProc(kind: u8, rtd: u32, idx: Buf[u32])
+    RecProc(kind: u8, rtd: *Obj, idx: Buf[u32])
     // A `case-lambda`: the procedures tried in order by arity.
     CaseLam(procs: Buf[Value])
     // A textual input port over code points.
@@ -104,66 +108,6 @@ enum Obj
     BinIn(b: Buf[u8], pos: usize, open: bool)
     BinOut(b: Buf[u8], open: bool)
 end Obj
-
-// The two spaces. Pairs live apart from the rest because they are most of what a program allocates:
-// a pair is two `Value`s in two parallel buffers, with no tag and nothing counted.
-struct Heap
-    cars: Buf[Value]
-    cdrs: Buf[Value]
-    pair_free: u32
-    objs: Buf[Obj]
-    obj_free: u32
-    // Allocations since the last collection; the machine collects at its next safe point once this
-    // passes `threshold`.
-    since_gc: usize
-    threshold: usize
-    live_pairs: usize
-    live_objs: usize
-    collections: usize
-end Heap
-
-new_heap() -> Heap = Heap(buf(), buf(), NONE, buf(), NONE, 0, 100_000, 0, 0, 0)
-
-impl Heap
-    cons(*self, a: Value, d: Value) -> Value
-        self.since_gc += 1
-        self.live_pairs += 1
-
-        if self.pair_free != NONE
-            val h = self.pair_free
-
-            self.pair_free = self.cdrs[usize(h)] match
-                Fix(n) -> u32(n)
-                else NONE
-            self.cars[usize(h)] = a
-            self.cdrs[usize(h)] = d
-            return Pair(h)
-
-        self.cars.push(a)
-        self.cdrs.push(d)
-        Pair(u32(self.cars.len() - 1))
-
-    alloc(*self, o: Obj) -> Value
-        self.since_gc += 1
-        self.live_objs += 1
-
-        if self.obj_free != NONE
-            val h = self.obj_free
-
-            self.obj_free = self.objs[usize(h)] match
-                Free(n) -> n
-                else NONE
-            self.objs[usize(h)] = o
-            return Ref(h)
-
-        self.objs.push(o)
-        Ref(u32(self.objs.len() - 1))
-
-    obj(self, h: u32) -> Obj = self.objs[usize(h)]
-
-    set_obj(*self, h: u32, o: Obj)
-        self.objs[usize(h)] = o
-end Heap
 
 // Whether `v` is a pair.
 is_pair(v: Value) -> bool = v match

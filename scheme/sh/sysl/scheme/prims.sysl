@@ -15,11 +15,11 @@ struct PrimDef
     min: int
     // -1: any number.
     max: int
-    f: &Fn(*Interp, []const Value) -> Result[Value, Value]
+    f: &Fn(@lets_out *Interp, @keeps []const Value) -> Result[Value, Value]
 
 impl Interp
     // Registers the primitive `name`, taking `min` to `max` arguments (`max` -1 for any).
-    reg(*self, name: string, min: int, max: int, f: &Fn(*Interp, []const Value) -> Result[Value, Value])
+    reg(*self, name: string, min: int, max: int, f: &Fn(@lets_out *Interp, @keeps []const Value) -> Result[Value, Value])
         val id = u32(self.prims.len())
 
         self.prims.push(PrimDef(name, min, max, f))
@@ -35,7 +35,7 @@ impl Interp
     // The error `who` raises for an argument that is not `what`.
     bad(*self, who: string, what: string, v: Value) -> Value = self.error_obj(s"$who: $what expected", [v])
 
-    want_pair(*self, v: Value, who: string) -> Result[u32, Value] = v match
+    want_pair(*self, v: Value, who: string) -> Result[*PairCell, Value] = v match
         Pair(h) -> Ok(h)
         else Err(self.bad(who, "a pair", v))
 
@@ -93,7 +93,7 @@ impl Interp
     // of nodes already under comparison as equal.
     equal(self, a: Value, b: Value) -> bool
         var todo: Buf[(Value, Value)] = buf()
-        var seen: Map[(u32, u32), bool] = map()
+        var seen: Map[(usize, usize), bool] = map()
         var steps = 0
 
         todo.push((a, b))
@@ -115,11 +115,11 @@ impl Interp
 
                     // Only once a structure is big enough to be circular is the seen set kept.
                     if steps > 1000
-                        if seen.get((hx, hy)).is_some() then continue
-                        seen.put((hx, hy), true)
+                        if seen.get((usize(hx), usize(hy))).is_some() then continue
+                        seen.put((usize(hx), usize(hy)), true)
 
-                    todo.push((self.heap.cdrs[usize(hx)], self.heap.cdrs[usize(hy)]))
-                    todo.push((self.heap.cars[usize(hx)], self.heap.cars[usize(hy)]))
+                    todo.push((hx.cdr, hy.cdr))
+                    todo.push((hx.car, hy.car))
                 Ref(hx) ->
                     val hy = y match
                         Ref(h) -> h
@@ -140,7 +140,7 @@ impl Interp
                                     if vx.len() != vy.len() then return false
 
                                     if steps > 1000
-                                        val key = (hx | 0x8000_0000, hy | 0x8000_0000)
+                                        val key = (usize(hx), usize(hy))
 
                                         if seen.get(key).is_some() then continue
                                         seen.put(key, true)
@@ -179,13 +179,13 @@ impl Interp
         self.reg("pair?", 1, 1, (it, a) -> Ok(Bool(is_pair(a[0]))))
         self.reg("null?", 1, 1, (it, a) -> Ok(Bool(a[0] == Nil)))
         self.reg("cons", 2, 2, (it, a) -> Ok(it.cons(a[0], a[1])))
-        self.reg("car", 1, 1, (it, a) -> Ok(it.heap.cars[usize(it.want_pair(a[0], "car")?)]))
-        self.reg("cdr", 1, 1, (it, a) -> Ok(it.heap.cdrs[usize(it.want_pair(a[0], "cdr")?)]))
+        self.reg("car", 1, 1, (it, a) -> Ok(it.want_pair(a[0], "car")?.car))
+        self.reg("cdr", 1, 1, (it, a) -> Ok(it.want_pair(a[0], "cdr")?.cdr))
         self.reg("set-car!", 2, 2, (it, a) ->
-            it.heap.cars[usize(it.want_pair(a[0], "set-car!")?)] = a[1]
+            it.want_pair(a[0], "set-car!")?.car = a[1]
             Ok(Unspec))
         self.reg("set-cdr!", 2, 2, (it, a) ->
-            it.heap.cdrs[usize(it.want_pair(a[0], "set-cdr!")?)] = a[1]
+            it.want_pair(a[0], "set-cdr!")?.cdr = a[1]
             Ok(Unspec))
 
         // `c[ad]{2,4}r`: the letters read right to left.
@@ -227,23 +227,23 @@ impl Interp
             var x = a[0]
 
             for _ in 0..<it.want_index(a[1], "list-tail")?
-                x = it.heap.cdrs[usize(it.want_pair(x, "list-tail")?)]
+                x = it.want_pair(x, "list-tail")?.cdr
 
             Ok(x))
         self.reg("list-ref", 2, 2, (it, a) ->
             var x = a[0]
 
             for _ in 0..<it.want_index(a[1], "list-ref")?
-                x = it.heap.cdrs[usize(it.want_pair(x, "list-ref")?)]
+                x = it.want_pair(x, "list-ref")?.cdr
 
-            Ok(it.heap.cars[usize(it.want_pair(x, "list-ref")?)]))
+            Ok(it.want_pair(x, "list-ref")?.car))
         self.reg("list-set!", 3, 3, (it, a) ->
             var x = a[0]
 
             for _ in 0..<it.want_index(a[1], "list-set!")?
-                x = it.heap.cdrs[usize(it.want_pair(x, "list-set!")?)]
+                x = it.want_pair(x, "list-set!")?.cdr
 
-            it.heap.cars[usize(it.want_pair(x, "list-set!")?)] = a[2]
+            it.want_pair(x, "list-set!")?.car = a[2]
             Ok(Unspec))
         self.reg("list-copy", 1, 1, (it, a) ->
             var items: Buf[Value] = buf()
@@ -394,7 +394,8 @@ impl Interp
             Ok(it.list_of([Fix(long(live.0)), Fix(long(live.1))])))
         // How deep the continuation is: frames, and values on the operand stack.
         self.reg("%depth", 0, 0, (it, a) -> Ok(Fix(long(it.frames.len() + it.vals.len()))))
-        self.reg("%heap-size", 0, 0, (it, a) -> Ok(it.list_of([Fix(long(it.heap.cars.len())), Fix(long(it.heap.objs.len()))])))
+        // The heap's blocks, and the bytes they hold in all.
+        self.reg("%heap-size", 0, 0, (it, a) -> Ok(it.list_of([Fix(long(it.heap.block_count())), Fix(long(it.heap.capacity()))])))
     end register_core
 
     private cxr(*self, name: string, v: Value) -> Result[Value, Value]
@@ -407,7 +408,7 @@ impl Interp
 
             val h = it_pair(self, x, name)?
 
-            x = if b[i] == u8('a') then self.heap.cars[usize(h)] else self.heap.cdrs[usize(h)]
+            x = if b[i] == u8('a') then h.car else h.cdr
 
         Ok(x)
 
@@ -447,7 +448,7 @@ impl Interp
         else None
 
     // A record procedure called with the values at `base + 1` onwards.
-    record_proc(*self, kind: u8, rtd: u32, idx: Buf[u32], base: u32) -> Result[unit, Value]
+    record_proc(*self, kind: u8, rtd: *Obj, idx: Buf[u32], base: u32) -> Result[unit, Value]
         val b = usize(base)
         val n = self.vals.len() - b - 1
         val nfields = self.heap.obj(rtd) match
@@ -487,11 +488,11 @@ impl Interp
         Ok(())
     end record_proc
 
-    private record_fields(self, v: Value, rtd: u32) -> Option[Buf[Value]] = v match
+    private record_fields(self, v: Value, rtd: *Obj) -> Option[Buf[Value]] = v match
         Ref(h) -> self.heap.obj(h) match
             Record(t, f) -> if t == rtd then Some(f) else None
             else None
         else None
 end Interp
 
-private it_pair(it: *Interp, v: Value, who: string) -> Result[u32, Value] = it.want_pair(v, who)
+private it_pair(it: *Interp, v: Value, who: string) -> Result[*PairCell, Value] = it.want_pair(v, who)

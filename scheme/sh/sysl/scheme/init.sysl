@@ -5,19 +5,25 @@ module sh.sysl.scheme
 
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
+import sysl.raw.ptr_cast
 import sysl.text.from_utf8_lossy
 
 private val PRELUDE = embed("prelude.scm")
 
 // An interpreter with every primitive and the prelude defined. With `live`, console output goes to
 // stdout as it is written; without, it is kept for `take_console`.
-new_interp(live: bool) -> Interp
-    var it = Interp(
+//
+// The interpreter is a counted box, so that its address is fixed: the heap's root hook reaches the
+// machine's registers and stacks through it.
+new_interp(live: bool) -> &Interp
+    val it: &Interp = Interp(
         heap = new_heap(), syms = buf(), sym_ids = map(), cells = buf(), cell_names = buf(), cell_of = map(),
         prims = buf(), prim_ids = map(), macros = map(), specials = map(), consts = buf(),
-        frames = buf(), vals = buf(), node = NConst(Unspec), env = NONE, acc = Unspec, returning = false,
+        frames = buf(), vals = buf(), node = NConst(Unspec), env = null, acc = Unspec, returning = false,
         winders = Nil, handlers = Nil, console = Unspec, cur_out = Unspec, cur_in = Unspec, cur_err = Unspec,
         live = live, console_in = Unspec, stdin_read = false, argv = buf(), exit_code = None, gensyms = 0, depth = 0)
+
+    it.heap.owner = ptr_cast(&*it)
 
     for i in 0..<SPECIAL_NAMES.len do it.specials.put(it.sym(SPECIAL_NAMES[i]), u32(i))
 
@@ -83,11 +89,9 @@ impl Interp
                 Err(e) ->
                     failed += 1
 
-                    val h = self.console match
-                        Ref(h) -> h
-                        else 0
-
-                    self.port_write(h, s"$e\n".bytes)
+                    self.console match
+                        Ref(h) -> self.port_write(h, s"$e\n".bytes)
+                        else ()
 
             if self.exit_code.is_some() then return Ok(failed)
 

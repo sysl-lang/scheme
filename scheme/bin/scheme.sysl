@@ -59,11 +59,11 @@ private session(args: []string) -> int
                 eprints(s"$e\n")
                 1
 
-    repl(&it)
+    repl(it)
 end session
 
 // The prompt: a line at a time, a datum evaluated as soon as it is complete.
-private repl(it: *Interp) -> int
+private repl(it: &Interp) -> int
     var input = stdin()
     var lines = console_lines(&input)
     var pending = ""
