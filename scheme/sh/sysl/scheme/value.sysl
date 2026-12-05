@@ -100,6 +100,9 @@ enum Obj
     InPort(cs: Buf[u32], pos: usize, open: bool)
     // A textual output port: its bytes so far, and whether it is the console.
     OutPort(b: Buf[u8], console: bool, open: bool, path: string)
+    // Binary ports over bytevectors.
+    BinIn(b: Buf[u8], pos: usize, open: bool)
+    BinOut(b: Buf[u8], open: bool)
 end Obj
 
 // The two spaces. Pairs live apart from the rest because they are most of what a program allocates:

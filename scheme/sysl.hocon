@@ -18,7 +18,3 @@ requires {
   heap = true
   os   = true
 }
-
-dependencies {
-  parsing { git = "github.com/sysl-lang/parsing", version = "0.15.2" }
-}

@@ -1,0 +1,60 @@
+module sh.sysl.scheme
+@tests
+
+// The programs under `tests/conformance/`, each held to its `.out`, and chibi-scheme's R7RS suite
+// under `tests/chibi/`, held to the count of tests it passes.
+
+import sysl.text.from_utf8_lossy
+
+val PROGRAMS = embed_dir("../../../../tests/conformance")
+val HARNESS = embed("../../../../tests/chibi/harness.scm")
+val R7RS_TESTS = embed("../../../../tests/chibi/r7rs-tests.scm")
+
+private file(name: string) -> Option[string]
+    for f in PROGRAMS
+        if f.path == name then return Some(from_utf8_lossy(f.bytes))
+
+    None
+
+@test
+cnf_every_program_writes_its_output()
+    var ran_any = 0
+
+    for f in PROGRAMS
+        if !f.path.ends_with(".scm") then continue
+
+        val stem = f.path[0..<f.path.bytes.len - 4]
+        val want = file(s"$stem.out") match
+            Some(t) -> t
+            None -> panic(s"tests/conformance/$stem.scm has no $stem.out")
+
+        assert_eq(s"$stem:\n${ran(from_utf8_lossy(f.bytes))}", s"$stem:\n$want")
+        ran_any += 1
+
+    assert_eq(ran_any, 5)
+
+// chibi's suite, run form by form so that a form this interpreter rejects (a complex literal) fails
+// alone. The failures are the complex numbers, which this interpreter does not have, and one
+// hexadecimal ratio whose exponent-looking digits chibi reads differently; any other change in the
+// counts is a regression or a fix, and either way the numbers here are updated by hand.
+@test
+chb_r7rs_suite_passes_what_it_passed()
+    var it = new_interp(false)
+    val src = s"${from_utf8_lossy(HARNESS)}\n${from_utf8_lossy(R7RS_TESTS)}\n(%summary)\n"
+    val failed_forms = it.run_text_continuing(src) match
+        Ok(n) -> n
+        Err(e) -> panic(e)
+    val out = it.take_console()
+    var fails = 0
+    var non_complex = ""
+
+    for line in out.split("\n")
+        if line.starts_with("FAIL")
+            fails += 1
+
+            if !line.contains("i|") && !line.contains("part") && !line.contains("magnitude") && !line.contains("angle") then non_complex = s"$non_complex$line\n"
+
+    assert(out.contains("passed 1160, failed 21"), out)
+    assert_eq(fails, 21)
+    assert_eq(failed_forms, 32)
+    assert_eq(non_complex, "FAIL [Numeric syntax] (string->number \"#x4000000000000001/3e1\"): expected #f got 4611686018427387905/993\n")

@@ -52,9 +52,15 @@ val SP_AND: u32 = 15
 val SP_OR: u32 = 16
 val SP_DEFINE_RECORD: u32 = 17
 val SP_INCLUDE: u32 = 18
+val SP_COND_EXPAND: u32 = 19
+val SP_SYNTAX_ERROR: u32 = 20
 
-val SPECIAL_NAMES: [19]string = ["quote", "quasiquote", "lambda", "define", "set!", "if", "begin", "let", "letrec", "letrec*",
-    "define-syntax", "let-syntax", "letrec-syntax", "syntax-rules", "cond", "and", "or", "define-record-type", "include"]
+val SPECIAL_NAMES: [21]string = ["quote", "quasiquote", "lambda", "define", "set!", "if", "begin", "let", "letrec", "letrec*",
+    "define-syntax", "let-syntax", "letrec-syntax", "syntax-rules", "cond", "and", "or", "define-record-type", "include",
+    "cond-expand", "syntax-error"]
+
+// The features `cond-expand` knows, as `features` answers them.
+val FEATURES: [7]string = ["r7rs", "exact-closed", "exact-rational", "ratios", "full-unicode", "sysl", "scheme"]
 
 // A body form once its head is known: an expression, or a definition of `slot`.
 private struct BodyItem
@@ -62,7 +68,9 @@ private struct BodyItem
     is_def: bool
     form: Value
 
-private val MAX_DEPTH: u32 = 10_000
+// How deeply the compiler recurses (nested expressions and macro expansions together) before it
+// refuses, well inside the 8 MB stack the process has.
+private val MAX_DEPTH: u32 = 3_000
 
 impl Interp
     // The node for the top-level form `x`.
@@ -291,8 +299,66 @@ impl Interp
 
             return self.compile(self.list_of(forms.view()), scope, top)
 
+        if k == SP_COND_EXPAND
+            for i in 1..<n
+                val clause = parts[i]
+
+                if self.feature_holds(self.car(clause))?
+                    return self.compile(self.cons(self.galias("begin"), self.cdr(clause)), scope, top)
+
+            return Ok(NConst(Unspec))
+
+        if k == SP_SYNTAX_ERROR
+            val msg = if n > 1 then self.str_text(parts[1]).unwrap_or("syntax error") else "syntax error"
+            var irr = ""
+
+            for i in 2..<n do irr = s"$irr ${self.show(self.strip(parts[i]), true)}"
+
+            return Err(s"$msg$irr")
+
         Err("unknown special form")
     end compile_special
+
+    // Whether a `cond-expand` requirement holds.
+    private feature_holds(*self, req: Value) -> Result[bool, string]
+        req match
+            Sym(id) ->
+                val name = self.sym_name(self.strip_sym(id))
+
+                if name == "else" then return Ok(true)
+
+                for f in FEATURES
+                    if f == name then return Ok(true)
+
+                Ok(false)
+            Pair(_) ->
+                val head = self.sym_name(self.strip_sym(self.want_sym_id(self.car(req))))
+                val args = self.forms(self.cdr(req), "cond-expand")?
+
+                if head == "and"
+                    for a in args
+                        if !self.feature_holds(a)? then return Ok(false)
+                    return Ok(true)
+
+                if head == "or"
+                    for a in args
+                        if self.feature_holds(a)? then return Ok(true)
+                    return Ok(false)
+
+                if head == "not" && args.len() == 1 then return Ok(!self.feature_holds(args[0])?)
+
+                // `(library (scheme base))`: the standard libraries are all here.
+                if head == "library" && args.len() == 1
+                    return Ok(self.car(args[0]) match
+                        Sym(l) -> self.sym_name(self.strip_sym(l)) == "scheme"
+                        else false)
+
+                Err("cond-expand: bad requirement")
+            else Err("cond-expand: bad requirement")
+
+    private want_sym_id(self, v: Value) -> u32 = v match
+        Sym(id) -> id
+        else 0
 
     // A transformer spec: `(syntax-rules ...)`, or the name of a macro already defined.
     private transformer(*self, spec: Value, scope: Option[&Scope]) -> Result[&Macro, string]

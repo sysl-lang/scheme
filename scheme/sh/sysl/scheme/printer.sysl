@@ -23,8 +23,12 @@ struct Printer
 
 impl Interp
     // `v` as `display` (`write` false) or `write` shows it, appended to `out`.
-    print_value(self, v: Value, out: Buf[u8], write: bool)
-        var p = Printer(out, write, self.cycle_nodes(v), 0)
+    print_value(self, v: Value, out: Buf[u8], write: bool) = self.print_shared(v, out, write, false)
+
+    // With `shared`, every pair or vector reached twice gets a label, not only those on a cycle
+    // (`write-shared`).
+    print_shared(self, v: Value, out: Buf[u8], write: bool, shared: bool)
+        var p = Printer(out, write, self.cycle_nodes(v, shared), 0)
 
         self.print_into(&p, v)
 
@@ -38,7 +42,7 @@ impl Interp
     // The pairs and vectors of `v` that are reached again while still being walked: the ones on a
     // cycle. A depth-first walk with an explicit stack, so a list a million long is no deeper than
     // one.
-    private cycle_nodes(self, v: Value) -> Map[u64, long]
+    private cycle_nodes(self, v: Value, shared: bool) -> Map[u64, long]
         var out: Map[u64, long] = map()
 
         if key_of(v).is_none() then return out
@@ -66,7 +70,9 @@ impl Interp
                 Some(1) ->
                     out.put(k, -1)
                     continue
-                Some(_) -> continue
+                Some(_) ->
+                    if shared then out.put(k, -1)
+                    continue
                 None -> ()
 
             val kids = self.children(top.0)
@@ -83,7 +89,7 @@ impl Interp
                     Some(ck) ->
                         state.get(ck) match
                             Some(1) -> out.put(ck, -1)
-                            Some(_) -> ()
+                            Some(_) -> if shared then out.put(ck, -1)
                             None -> stack.push((c, false))
                     None -> ()
 
@@ -149,7 +155,16 @@ impl Interp
             Sym(id) ->
                 val name = self.sym_name(id)
 
-                if p.write && symbol_needs_bars(name) then emit(p, s"|$name|") else emit(p, name)
+                if p.write && symbol_needs_bars(name)
+                    emit(p, "|")
+
+                    for c in name.bytes
+                        if c == u8('|') || c == u8('\\') then p.out.push(u8('\\'))
+                        p.out.push(c)
+
+                    emit(p, "|")
+                else
+                    emit(p, name)
             Prim(id) -> emit(p, s"#<procedure ${self.prim_name(id)}>")
             Pair(_) ->
                 if self.label(p, v) then return
@@ -292,6 +307,8 @@ impl Interp
                 emit(p, ">")
             InPort(_, _, _) -> emit(p, "#<input-port>")
             OutPort(_, _, _, _) -> emit(p, "#<output-port>")
+            BinIn(_, _, _) -> emit(p, "#<binary-input-port>")
+            BinOut(_, _) -> emit(p, "#<binary-output-port>")
             Free(_) -> emit(p, "#<free>")
     end print_obj
 end Interp
@@ -307,13 +324,24 @@ private symbol_needs_bars(name: string) -> bool
     if b.len == 0 then return true
 
     for c in b
-        if c <= 32 || c == u8('(') || c == u8(')') || c == u8('"') || c == u8(';') || c == u8('|') || c == u8('\'') || c == u8('[') || c == u8(']') then return true
+        if c <= 32 || c == u8('(') || c == u8(')') || c == u8('"') || c == u8(';') || c == u8('|') || c == u8('\'') || c == u8('[') || c == u8(']') || c == u8(',') || c == u8('`') || c == u8('\\') then return true
 
     if b[0] == u8('#') then return true
     if name == "." then return true
 
-    // Something that would read as a number.
-    if b[0] >= u8('0') && b[0] <= u8('9') then return true
-    if (b[0] == u8('+') || b[0] == u8('-') || b[0] == u8('.')) && b.len > 1 && b[1] >= u8('0') && b[1] <= u8('9') then return true
+    // Something that would read as a number, or that a fuller tower would: `+i`, `-.4`, `+inf.0`,
+    // `+nan.0` and anything after them.
+    val is_digit = (c: u8) -> c >= u8('0') && c <= u8('9')
+
+    if is_digit(b[0]) then return true
+    if b[0] == u8('.') && b.len > 1 && is_digit(b[1]) then return true
+
+    if b[0] == u8('+') || b[0] == u8('-')
+        if b.len > 1 && is_digit(b[1]) then return true
+        if b.len > 2 && b[1] == u8('.') && is_digit(b[2]) then return true
+
+        val low = name.to_lower()
+
+        if low == "+i" || low == "-i" || low.starts_with("+inf.") || low.starts_with("-inf.") || low.starts_with("+nan.") || low.starts_with("-nan.") then return true
 
     false

@@ -90,6 +90,11 @@
     ((_ (formals body1 body2 ...) ...)
      (%case-lambda (lambda formals body1 body2 ...) ...))))
 
+(define (make-parameter value . converter)
+  (if (null? converter)
+      (%make-parameter value #f)
+      (%make-parameter ((car converter) value) (car converter))))
+
 (define (%parameterize p v thunk)
   (let* ((conv (%param-converter p))
          (new (if conv (conv v) v))
@@ -161,6 +166,18 @@
                 (%promise-update! promise* promise))
             (force promise)))
       promise))
+
+;; The simplest rational in [x - e, x + e]: the Stern-Brocot descent, by continued fractions.
+(define (rationalize x e)
+  (define (simplest lo hi)
+    (let ((fl (floor lo)))
+      (cond ((= fl lo) fl)
+            ((< fl (floor hi)) (+ fl 1))
+            (else (+ fl (/ (simplest (/ (- hi fl)) (/ (- lo fl)))))))))
+  (let ((lo (- x (abs e))) (hi (+ x (abs e))))
+    (cond ((positive? lo) (simplest lo hi))
+          ((negative? hi) (- (simplest (- hi) (- lo))))
+          (else (if (and (exact? x) (exact? e)) 0 0.0)))))
 
 (define (%cars ls) (if (null? ls) '() (cons (car (car ls)) (%cars (cdr ls)))))
 (define (%cdrs ls) (if (null? ls) '() (cons (cdr (car ls)) (%cdrs (cdr ls)))))

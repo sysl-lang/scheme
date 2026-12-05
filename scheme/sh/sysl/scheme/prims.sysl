@@ -324,10 +324,8 @@ impl Interp
             Ok(it.heap.alloc(RecProc(kind, rtd, idx))))
 
         // Parameters.
-        self.reg("make-parameter", 1, 2, (it, a) ->
-            val conv = if a.len > 1 then a[1] else Absent
-
-            Ok(it.heap.alloc(Param(a[0], conv))))
+        // `(%make-parameter value converter)`: the value already converted; `#f` for no converter.
+        self.reg("%make-parameter", 2, 2, (it, a) -> Ok(it.heap.alloc(Param(a[0], if a[1] == Bool(false) then Absent else a[1]))))
         self.reg("%param-converter", 1, 1, (it, a) -> a[0] match
             Ref(h) -> it.heap.obj(h) match
                 Param(_, c) -> Ok(if c == Absent then Bool(false) else c)
@@ -394,6 +392,8 @@ impl Interp
             val live = it.collect()
 
             Ok(it.list_of([Fix(long(live.0)), Fix(long(live.1))])))
+        // How deep the continuation is: frames, and values on the operand stack.
+        self.reg("%depth", 0, 0, (it, a) -> Ok(Fix(long(it.frames.len() + it.vals.len()))))
         self.reg("%heap-size", 0, 0, (it, a) -> Ok(it.list_of([Fix(long(it.heap.cars.len())), Fix(long(it.heap.objs.len()))])))
     end register_core
 

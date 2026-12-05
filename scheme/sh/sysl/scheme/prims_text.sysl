@@ -363,10 +363,20 @@ impl Interp
         var out: Buf[u32] = buf()
 
         for c in cs
-            // The one full case mapping R7RS's tests ask for: a sharp s upcases to two letters.
+            // The unconditional full mappings of Unicode's SpecialCasing that change length and that
+            // R7RS's examples use: ß, ẞ, İ and ǰ. The rest map a code point to one code point.
             if mode == 0 && c == 0xDF
                 out.push(u32('S'))
                 out.push(u32('S'))
+            elif mode == 0 && c == 0x1F0
+                out.push(u32('J'))
+                out.push(0x30C)
+            elif mode != 0 && c == 0x130
+                out.push(u32('i'))
+                out.push(0x307)
+            elif mode == 2 && (c == 0xDF || c == 0x1E9E)
+                out.push(u32('s'))
+                out.push(u32('s'))
             elif mode == 0
                 out.push(char_upcase(c))
             elif mode == 1

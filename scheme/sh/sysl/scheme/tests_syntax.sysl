@@ -1,0 +1,123 @@
+module sh.sysl.scheme
+@tests
+
+// The special forms, the derived forms, and syntax-rules with its hygiene.
+
+@test
+syn_core_forms()
+    assert_eq(evs(["(if #f 1)", "(if '() 'yes 'no)", "((lambda (x . r) (list x r)) 1 2 3)", "((lambda r r))", "(let () 5)",
+        "(begin 1 2 3)", "(let ((x 1)) (set! x 2) x)", "(define x 10) (set! x (+ x 1)) x"]),
+        "#<unspecified> | yes | (1 (2 3)) | () | 5 | 3 | 2 | 11")
+
+@test
+syn_let_family_scopes()
+    assert_eq(evs(["(let ((x 1) (y 2)) (let ((x y) (y x)) (list x y)))", "(let* ((x 1) (y (+ x 1))) (list x y))",
+        "(letrec ((even? (lambda (n) (if (= n 0) #t (odd? (- n 1))))) (odd? (lambda (n) (if (= n 0) #f (even? (- n 1)))))) (even? 100))",
+        "(letrec* ((a 1) (b (+ a 1))) b)", "(let loop ((i 0) (acc '())) (if (= i 3) acc (loop (+ i 1) (cons i acc))))"]),
+        "(2 1) | (1 2) | #t | 2 | (2 1 0)")
+    // Named let: the loop's name is not visible to the initial values.
+    assert_eq(ev("(define (loop x) 'outer) (let loop ((v (loop 1))) v)"), "outer")
+
+@test
+syn_internal_definitions_are_letrec_star()
+    assert_eq(ev("(define (f) (define a 1) (define (g) (* a 10)) (define b (g)) (+ a b)) (f)"), "11")
+    assert_eq(ev("(define (f) (begin (define a 1) (define b 2)) (+ a b)) (f)"), "3")
+    assert_eq(ev("(define (f) (define b a) (define a 1) b) (f)"), "!error: a variable is used before its definition")
+    assert_eq(ev("(define ((adder n) m) (+ n m)) ((adder 3) 4)"), "7")
+
+@test
+syn_conditionals()
+    assert_eq(evs(["(cond ((assv 'b '((a 1) (b 2))) => cadr) (else 'no))", "(cond (#f 1) ((+ 1 1)))", "(cond (#f 1))",
+        "(case (* 2 3) ((2 3 5 7) 'prime) ((1 4 6 8 9) 'composite))", "(case 'x ((a) 1) (else => (lambda (k) (list k))))",
+        "(and 1 2 'c)", "(and)", "(or #f '(b c) #t)", "(or)", "(when (> 1 0) 'a 'b)", "(unless #f 'c)"]),
+        "2 | 2 | #<unspecified> | composite | (x) | c | #t | (b c) | #f | b | c")
+
+@test
+syn_do_loops()
+    assert_eq(ev("(do ((vec (make-vector 5)) (i 0 (+ i 1))) ((= i 5) vec) (vector-set! vec i i))"), "#(0 1 2 3 4)")
+    assert_eq(ev("(let ((x '(1 3 5 7 9))) (do ((x x (cdr x)) (sum 0 (+ sum (car x)))) ((null? x) sum)))"), "25")
+
+@test
+syn_quasiquote_nesting_and_splicing()
+    assert_eq(evs(["`(list ,(+ 1 2) 4)", "(let ((name 'a)) `(list ,name ',name))", "`(a ,(+ 1 2) ,@(map abs '(4 -5 6)) b)",
+        "`((foo ,(- 10 3)) ,@(cdr '(c)) . ,(car '(cons)))", "`#(10 5 ,(sqrt 4) ,@(map sqrt '(16 9)) 8)",
+        "`(a `(b ,(c ,(+ 1 2))))", "`(1 ,@'() 2)"]),
+        "(list 3 4) | (list a 'a) | (a 3 4 5 6 b) | ((foo 7) . cons) | #(10 5 2 4 3 8) | (a `(b ,(c 3))) | (1 2)")
+
+@test
+syn_syntax_rules_does_not_capture_the_users_variables()
+    // The macro's `t` is not the user's `t`.
+    assert_eq(ev("(define-syntax my-or (syntax-rules () ((_) #f) ((_ e) e) ((_ e r ...) (let ((t e)) (if t t (my-or r ...)))))) (define t 5) (my-or #f t)"), "5")
+    // A swap through a temporary named like the user's variable.
+    assert_eq(ev("(define-syntax swap! (syntax-rules () ((_ a b) (let ((tmp a)) (set! a b) (set! b tmp))))) (define tmp 1) (define y 2) (swap! tmp y) (list tmp y)"), "(2 1)")
+
+@test
+syn_syntax_rules_free_identifiers_mean_the_definitions_bindings()
+    // The user's local `if` and `list` do not reach into the expansion.
+    assert_eq(ev("(define-syntax my-if (syntax-rules () ((_ c a b) (cond (c a) (else b))))) (let ((if list) (else #f)) (my-if #t 1 2))"), "1")
+    assert_eq(ev("(define-syntax two (syntax-rules () ((_ x) (list x x)))) (let ((list vector)) (two 1))"), "(1 1)")
+    // A local macro sees the variable of its definition's scope, not the one at its use.
+    assert_eq(ev("(let ((x 'outer)) (let-syntax ((m (syntax-rules () ((m) x)))) (let ((x 'inner)) (m))))"), "outer")
+
+@test
+syn_syntax_rules_patterns()
+    assert_eq(ev("(define-syntax f (syntax-rules () ((_ (a b) ...) (list (+ a b) ...)))) (f (1 2) (3 4) (5 6))"), "(3 7 11)")
+    assert_eq(ev("(define-syntax f (syntax-rules () ((_ a ... z) '(z a ...)))) (f 1 2 3 4)"), "(4 1 2 3)")
+    assert_eq(ev("(define-syntax f (syntax-rules () ((_ (a ...) ...) '((a ... 0) ...)))) (f (1 2) () (3))"), "((1 2 0) (0) (3 0))")
+    assert_eq(ev("(define-syntax f (syntax-rules () ((_ (a ...) ...) '(a ... ...)))) (f (1 2) () (3))"), "(1 2 3)")
+    assert_eq(ev("(define-syntax f (syntax-rules () ((_ #(a ...)) (+ a ...)))) (f #(1 2 3))"), "6")
+    assert_eq(ev("(define-syntax f (syntax-rules () ((_ a . rest) 'rest))) (f 1 2 . 3)"), "(2 . 3)")
+    assert_eq(ev("(define-syntax f (syntax-rules (=>) ((_ a => b) 'arrow) ((_ a b c) 'plain))) (list (f 1 => 2) (f 1 2 3))"), "(arrow plain)")
+    assert_eq(ev("(define-syntax f (syntax-rules () ((_ _ x) x))) (f 1 2)"), "2")
+    assert_eq(ev("(define-syntax f (syntax-rules () ((_ x) x))) (f)"), "!error: no syntax-rules pattern matches (f)")
+
+@test
+syn_a_literal_shadowed_by_a_local_binding_does_not_match()
+    assert_eq(ev("(let ((=> #f)) (cond (#t => 'ok)))"), "ok")
+    assert_eq(ev("(define-syntax f (syntax-rules (else) ((_ else) 'lit) ((_ x) 'var))) (list (f else) (let ((else 1)) (f else)))"), "(lit var)")
+
+@test
+syn_custom_ellipsis_and_escapes()
+    assert_eq(ev("(define-syntax f (syntax-rules ::: () ((_ a :::) (list a :::)))) (f 1 2)"), "(1 2)")
+    assert_eq(ev("(define-syntax f (syntax-rules () ((_ x) '(... ...)))) (f 1)"), "...")
+    assert_eq(ev("(define-syntax def-begin (syntax-rules () ((_ name) (define-syntax name (syntax-rules () ((_ e (... ...)) (begin e (... ...)))))))) (def-begin seq) (seq 1 2 3)"), "3")
+
+@test
+syn_macro_defining_macros_and_recursion()
+    assert_eq(ev("(define-syntax my-let* (syntax-rules () ((_ () body ...) (let () body ...)) ((_ ((x v) rest ...) body ...) (let ((x v)) (my-let* (rest ...) body ...))))) (my-let* ((a 1) (b (+ a 1)) (c (* b 3))) (list a b c))"), "(1 2 6)")
+    assert_eq(ev("(letrec-syntax ((ev? (syntax-rules () ((_) #t) ((_ x . r) (od? . r)))) (od? (syntax-rules () ((_) #f) ((_ x . r) (ev? . r))))) (ev? 1 2 3 4))"), "#t")
+
+@test
+syn_internal_define_syntax()
+    assert_eq(ev("(define (f x) (define-syntax twice (syntax-rules () ((_ e) (begin e e)))) (define n 0) (twice (set! n (+ n x))) n) (f 5)"), "10")
+
+@test
+syn_record_types()
+    assert_eq(ev("(define-record-type <pare> (kons x y) pare? (x kar set-kar!) (y kdr)) (define k (kons 1 2)) (set-kar! k 3) (list (pare? k) (pare? 5) (kar k) (kdr k))"), "(#t #f 3 2)")
+    assert_eq(ev("(define-record-type a (mk-a) a?) (define-record-type b (mk-b) b?) (list (a? (mk-a)) (a? (mk-b)))"), "(#t #f)")
+    assert_eq(ev("(define-record-type p (mk x) p? (x px)) (px 5)"), "!error: record accessor: not a record of this type 5")
+
+@test
+syn_values_and_receivers()
+    assert_eq(evs(["(call-with-values (lambda () (values 1 2)) +)", "(let-values (((a b) (values 1 2)) ((c . d) (values 3 4 5))) (list a b c d))",
+        "(let*-values (((a) (values 1)) ((b) (values (+ a 1)))) (list a b))", "(define-values (x y . z) (values 1 2 3 4)) (list x y z)",
+        "(receive (a . b) (values 1 2 3) (list a b))"]),
+        "3 | (1 2 3 (4 5)) | (1 2) | (1 2 (3 4)) | (1 (2 3))")
+
+@test
+syn_case_lambda_dispatches_by_arity()
+    assert_eq(ev("(define f (case-lambda ((a) (list 'one a)) ((a b) (list 'two a b)) ((a . r) (list 'many a r)))) (list (f 1) (f 1 2) (f 1 2 3))"), "((one 1) (two 1 2) (many 1 (2 3)))")
+
+@test
+syn_cond_expand_and_syntax_errors()
+    assert_eq(ev("(cond-expand ((and r7rs (not no-such)) 'yes) (else 'no))"), "yes")
+    assert_eq(ev("(cond-expand (no-such 1) (else 2))"), "2")
+    assert_eq(ev("(define-syntax f (syntax-rules () ((_) (syntax-error \"f needs an argument\" here)))) (f)"), "!error: f needs an argument here")
+
+@test
+syn_errors_in_forms_are_reported()
+    assert_eq(ev("(if)"), "!error: if: bad syntax")
+    assert_eq(ev("(lambda (1) 1)"), "!error: lambda: a parameter is not an identifier")
+    assert_eq(ev("(let ((x)) x)"), "!error: let: a binding is (name init)")
+    assert_eq(ev("if"), "!error: syntax keyword 'if' used as a variable")
+    assert_eq(ev("(define-syntax loop (syntax-rules () ((_ x) (loop x)))) (loop 1)"), "!error: the expansion nests too deeply")

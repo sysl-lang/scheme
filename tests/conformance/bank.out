@@ -1,0 +1,16 @@
+ok
+(refused bob)
+(error record accessor: not a record of this type (not-an-account))
+(50 20)
+(3 2)
+root
+  a
+    leaf1
+    leaf2
+  b
+    c
+      leaf3
+9261/8
+1157.625
+717897987691852588770249
+999999999970000000000299999999999

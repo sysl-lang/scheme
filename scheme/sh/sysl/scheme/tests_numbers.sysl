@@ -1,0 +1,78 @@
+module sh.sysl.scheme
+@tests
+
+// The numeric tower: fixnums promote to bignums on overflow and come back when they fit, exact
+// division makes rationals, and an inexact operand makes the result inexact.
+
+@test
+num_fixnum_overflow_promotes_and_results_that_fit_demote()
+    assert_eq(ev("(+ 9223372036854775807 1)"), "9223372036854775808")
+    assert_eq(ev("(- -9223372036854775808 1)"), "-9223372036854775809")
+    assert_eq(ev("(* 4294967296 4294967296)"), "18446744073709551616")
+    assert_eq(ev("(- (+ 9223372036854775807 1) 1)"), "9223372036854775807")
+    assert_eq(ev("(fixnum-sized? (- (+ 9223372036854775807 1) 1))"), "!error: unbound variable: fixnum-sized?")
+    assert_eq(ev("(eqv? (- (+ 9223372036854775807 1) 1) 9223372036854775807)"), "#t")
+    assert_eq(ev("(quotient -9223372036854775808 -1)"), "9223372036854775808")
+    assert_eq(ev("(abs -9223372036854775808)"), "9223372036854775808")
+
+@test
+num_factorial_of_a_hundred_is_exact()
+    assert_eq(ev("(define (f n) (if (= n 0) 1 (* n (f (- n 1))))) (f 30)"), "265252859812191058636308480000000")
+    assert_eq(ev("(define (f n) (if (= n 0) 1 (* n (f (- n 1))))) (string-length (number->string (f 100)))"), "158")
+
+@test
+num_exact_division_makes_rationals_in_lowest_terms()
+    assert_eq(ev("(list (/ 6 4) (/ 6 3) (/ -1 3) (/ 1 -3) (/ 3) (+ 1/3 2/3) (* 2/3 3/2) (- 1/2 1/3))"), "(3/2 2 -1/3 -1/3 1/3 1 1 1/6)")
+    assert_eq(ev("(list (numerator 6/4) (denominator 6/4) (denominator 5) (exact? 1/2) (integer? 4/2))"), "(3 2 1 #t #t)")
+    assert_eq(ev("(/ 1 0)"), "!error: /: division by zero")
+    assert_eq(ev("(/ 1.0 0)"), "+inf.0")
+
+@test
+num_inexact_contagion_and_conversions()
+    assert_eq(ev("(list (+ 1 0.5) (* 2 1.5) (exact 2.5) (exact 3.0) (inexact 1/4) (exact->inexact 1/3))"), "(1.5 3.0 5/2 3 0.25 0.3333333333333333)")
+    assert_eq(ev("(list (max 1 2.0) (min 1 2) (max 1/2 1/3))"), "(2.0 1 1/2)")
+    assert_eq(ev("(exact +inf.0)"), "!error: exact: a finite number expected +inf.0")
+
+@test
+num_comparisons_are_exact_across_kinds()
+    assert_eq(ev("(list (= 1 1.0) (< 1/3 0.3333333333333333) (= 1/3 0.3333333333333333) (< 1 2 3) (< 1 3 2) (= +nan.0 +nan.0))"), "(#t #f #f #t #f #f)")
+    assert_eq(ev("(= 9007199254740993 9007199254740992.0)"), "#f")
+
+@test
+num_rounding_family_and_round_to_even()
+    assert_eq(ev("(list (floor 2.5) (ceiling 2.5) (truncate -2.5) (round 2.5) (round 3.5) (round -2.5) (round 7/2) (round 5/2) (floor -7/2))"), "(2.0 3.0 -2.0 2.0 4.0 -2.0 4 2 -4)")
+
+@test
+num_integer_division_family()
+    assert_eq(ev("(list (quotient 17 -5) (remainder 17 -5) (modulo 17 -5) (modulo -17 5) (floor-quotient -7 2) (truncate-remainder -7 2))"), "(-3 2 -3 3 -4 -1)")
+    assert_eq(ev("(call-with-values (lambda () (floor/ -7 2)) list)"), "(-4 1)")
+    assert_eq(ev("(call-with-values (lambda () (truncate/ -7 2)) list)"), "(-3 -1)")
+    assert_eq(ev("(modulo (expt 10 30) 7)"), "1")
+    assert_eq(ev("(list (gcd 12 18) (lcm 4 6) (gcd) (lcm) (gcd -4 6))"), "(6 12 0 1 2)")
+    assert_eq(ev("(quotient 1 0)"), "!error: quotient: division by zero 1 0")
+    assert_eq(ev("(list (even? 0) (odd? -3) (even? (expt 2 70)))"), "(#t #t #t)")
+
+@test
+num_powers_and_roots()
+    assert_eq(ev("(list (expt 2 10) (expt 2 -2) (expt 2/3 2) (expt 0 0) (expt 2.0 0.5) (sqrt 16) (sqrt 1/4) (sqrt 2))"), "(1024 1/4 4/9 1 1.4142135623730951 4 1/2 1.4142135623730951)")
+    assert_eq(ev("(call-with-values (lambda () (exact-integer-sqrt 17)) list)"), "(4 1)")
+    assert_eq(ev("(sqrt (expt 10 40))"), "100000000000000000000")
+
+@test
+num_text_both_ways()
+    assert_eq(ev("(list (number->string 255 16) (number->string -255 2) (number->string 9/16 8) (number->string 1.5))"), "(\"ff\" \"-11111111\" \"11/20\" \"1.5\")")
+    assert_eq(ev("(number->string 10 3)"), "!error: number->string: a radix of 2, 8, 10 or 16 expected 3")
+    assert_eq(ev("(list (string->number \"ff\" 16) (string->number \"#b101\") (string->number \"1e2\") (string->number \"abc\") (string->number \"1/0\") (string->number \"-\"))"), "(255 5 100.0 #f #f #f)")
+
+@test
+num_predicates()
+    assert_eq(ev("(list (integer? 2.0) (integer? 2.5) (rational? 1/2) (rational? +inf.0) (exact-integer? 5) (exact-integer? 5.0) (real? 1) (number? 'a) (zero? 0.0) (negative? -1/2))"), "(#t #f #t #f #t #f #t #f #t #t)")
+    assert_eq(ev("(list (exact-rational? 1/2) (infinite? -inf.0) (finite? 1e308) (nan? 1))"), "(#t #t #t #f)")
+
+@test
+num_transcendental_functions()
+    assert_eq(ev("(list (exp 0) (log 1) (sin 0) (atan 1 1) (log 8 2))"), "(1.0 0.0 0.0 0.7853981633974483 3.0)")
+
+@test
+num_rationalize_finds_the_simplest()
+    assert_eq(ev("(list (rationalize 3/10 1/10) (rationalize -3/10 1/10) (rationalize 1/3 0))"), "(1/3 -1/3 1/3)")

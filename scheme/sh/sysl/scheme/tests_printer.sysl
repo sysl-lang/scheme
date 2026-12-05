@@ -1,0 +1,46 @@
+module sh.sysl.scheme
+@tests
+
+// `display` and `write`: what each shows, and that both terminate on circular structure.
+
+@test
+prt_display_and_write_differ_on_strings_chars_and_symbols()
+    assert_eq(ran("(display \"a\\\"b\") (display #\\x) (display '|a b|)"), "a\"bxa b")
+    assert_eq(ran("(write \"a\\\"b\") (write #\\x) (write '|a b|)"), "\"a\\\"b\"#\\x|a b|")
+    assert_eq(ran("(write (list #\\space #\\x7 #\\x0))"), "(#\\space #\\alarm #\\null)")
+
+@test
+prt_symbols_that_would_not_read_back_are_barred()
+    assert_eq(ran("(for-each (lambda (s) (write s) (display \" \")) (list '|1x| '|+5| '|-.4| '|.| '|a,b| '|x\\|y| (string->symbol \"\") '+ '- '... 'a.b))"),
+        "|1x| |+5| |-.4| |.| |a,b| |x\\|y| || + - ... a.b ")
+
+@test
+prt_reals_are_shortest_with_a_point_or_exponent()
+    assert_eq(ran("(for-each (lambda (x) (write x) (display \" \")) (list 1.0 -0.5 0.1 100.0 1e21 1.5e-7 1e-7 123456.789 -0.0 (/ 1.0 3)))"),
+        "1.0 -0.5 0.1 100.0 1.0e+21 1.5e-7 1.0e-7 123456.789 -0.0 0.3333333333333333 ")
+    assert_eq(ran("(write (list (/ 0. 0.) (/ 1. 0.) (/ -1. 0.)))"), "(+nan.0 +inf.0 -inf.0)")
+    assert_eq(ran("(write 1.7976931348623157e308)"), "1.7976931348623157e+308")
+
+@test
+prt_circular_lists_and_vectors_get_labels()
+    assert_eq(ran("(define l (list 1 2 3)) (set-cdr! (cddr l) l) (write l)"), "#0=(1 2 3 . #0#)")
+    assert_eq(ran("(define l (list 1 2)) (set-car! l l) (write l)"), "#0=(#0# 2)")
+    assert_eq(ran("(define v (vector 1 2)) (vector-set! v 1 v) (display v)"), "#0=#(1 #0#)")
+    // Two cycles, two labels.
+    assert_eq(ran("(define a (list 'a)) (set-cdr! a a) (define b (list 'b)) (set-cdr! b b) (write (list a b))"), "(#0=(a . #0#) #1=(b . #1#))")
+
+@test
+prt_shared_but_acyclic_structure_is_written_in_full_unless_write_shared()
+    assert_eq(ran("(define x (list 1 2)) (write (list x x))"), "((1 2) (1 2))")
+    assert_eq(ran("(define x (list 1 2)) (write-shared (list x x))"), "(#0=(1 2) #0#)")
+
+@test
+prt_a_long_list_prints_without_deep_recursion()
+    assert_eq(ran("(define l (let loop ((i 0) (acc '())) (if (= i 200000) acc (loop (+ i 1) (cons 0 acc))))) (display (string-length (let ((p (open-output-string))) (write l p) (get-output-string p))))"), "400001")
+
+@test
+prt_procedures_records_and_others()
+    assert_eq(ran("(define (f) 1) (write f) (write car)"), "#<procedure f>#<procedure car>")
+    assert_eq(ran("(define-record-type point (mk x y) point? (x px) (y py)) (write (mk 1 '(2)))"), "#<point 1 (2)>")
+    assert_eq(ran("(write (list (if #f #f) (eof-object)))"), "(#<unspecified> #<eof>)")
+    assert_eq(ran("(write (call/cc (lambda (k) k)))"), "#<continuation>")

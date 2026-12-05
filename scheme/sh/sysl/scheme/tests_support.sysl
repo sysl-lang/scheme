@@ -1,0 +1,32 @@
+module sh.sysl.scheme
+@tests
+
+// What the tests are written with: a program run in a fresh interpreter, and what it showed.
+
+// The console output of the program `src`, then `!` and the report if an error ended it.
+ran(src: string) -> string
+    var it = new_interp(false)
+    val r = it.run_text(src)
+    val out = it.take_console()
+
+    r match
+        Ok(_) -> out
+        Err(e) -> s"$out!$e"
+
+// The value of the program `src`'s last form, as `write` shows it, or `!` and the report.
+ev(src: string) -> string
+    var it = new_interp(false)
+
+    it.run_text(src) match
+        Ok(v) -> it.show(v, true)
+        Err(e) -> s"!$e"
+
+// `ev` for each program, joined by " | ".
+evs(srcs: []const string) -> string
+    var out = ""
+
+    for i in 0..<srcs.len
+        if i > 0 then out = s"$out | "
+        out = s"$out${ev(srcs[i])}"
+
+    out

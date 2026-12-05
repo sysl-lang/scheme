@@ -94,7 +94,7 @@ impl Interp
         val h = self.out_port(a, 1, who)?
         var b: Buf[u8] = buf()
 
-        self.print_value(a[0], b, write)
+        self.print_shared(a[0], b, write, who == "write-shared")
         self.port_write(h, b.view())
         Ok(Unspec)
 
@@ -122,6 +122,8 @@ impl Interp
                             Err(e) -> return Err(self.error_kind(EK_FILE, s"cannot write '$path': $e", []))
 
                     if !console then self.heap.set_obj(h, OutPort(b, console, false, path))
+            BinIn(b, pos, _) -> if input then self.heap.set_obj(h, BinIn(b, pos, false))
+            BinOut(b, _) -> if output then self.heap.set_obj(h, BinOut(b, false))
             _ -> return Err(self.bad("close-port", "a port", v))
 
         Ok(Unspec)
@@ -154,6 +156,8 @@ impl Interp
             it.port_write(h, b.view())
             Ok(Unspec))
         self.reg("flush-output-port", 0, 1, (it, a) ->
+            if a.len > 0 && it.port_kind(a[0]) == 4 then return Ok(Unspec)
+
             val h = it.out_port(a, 0, "flush-output-port")?
 
             it.heap.obj(h) match
@@ -254,19 +258,21 @@ impl Interp
         self.reg("close-port", 1, 1, (it, a) -> it.close(a[0], true, true))
         self.reg("close-input-port", 1, 1, (it, a) -> it.close(a[0], true, false))
         self.reg("close-output-port", 1, 1, (it, a) -> it.close(a[0], false, true))
-        self.reg("input-port?", 1, 1, (it, a) -> Ok(Bool(it.port_kind(a[0]) == 1)))
-        self.reg("output-port?", 1, 1, (it, a) -> Ok(Bool(it.port_kind(a[0]) == 2)))
+        self.reg("input-port?", 1, 1, (it, a) -> Ok(Bool(it.port_kind(a[0]) == 1 || it.port_kind(a[0]) == 3)))
+        self.reg("output-port?", 1, 1, (it, a) -> Ok(Bool(it.port_kind(a[0]) == 2 || it.port_kind(a[0]) == 4)))
         self.reg("port?", 1, 1, (it, a) -> Ok(Bool(it.port_kind(a[0]) != 0)))
-        self.reg("textual-port?", 1, 1, (it, a) -> Ok(Bool(it.port_kind(a[0]) != 0)))
-        self.reg("binary-port?", 1, 1, (it, a) -> Ok(Bool(false)))
+        self.reg("textual-port?", 1, 1, (it, a) -> Ok(Bool(it.port_kind(a[0]) == 1 || it.port_kind(a[0]) == 2)))
+        self.reg("binary-port?", 1, 1, (it, a) -> Ok(Bool(it.port_kind(a[0]) >= 3)))
         self.reg("input-port-open?", 1, 1, (it, a) -> Ok(Bool(a[0] match
             Ref(h) -> it.heap.obj(h) match
                 InPort(_, _, open) -> open
+                BinIn(_, _, open) -> open
                 else false
             else false)))
         self.reg("output-port-open?", 1, 1, (it, a) -> Ok(Bool(a[0] match
             Ref(h) -> it.heap.obj(h) match
                 OutPort(_, _, open, _) -> open
+                BinOut(_, open) -> open
                 else false
             else false)))
 
@@ -317,11 +323,104 @@ impl Interp
             Ok(it.list_of(items.view())))
     end register_io
 
-    // 1 for an input port, 2 for an output port, 0 for anything else.
+    // 1 for a textual input port, 2 for a textual output port, 3 and 4 for binary ones, 0 for
+    // anything else.
     private port_kind(self, v: Value) -> int = v match
         Ref(h) -> self.heap.obj(h) match
             InPort(_, _, _) -> 1
             OutPort(_, _, _, _) -> 2
+            BinIn(_, _, _) -> 3
+            BinOut(_, _) -> 4
             else 0
         else 0
+
+    // The binary input port an optional argument at `a[i]` names.
+    private bin_in(*self, a: []const Value, i: usize, who: string) -> Result[u32, Value]
+        val p = if a.len > i then a[i] else self.param_value(self.cur_in)
+
+        p match
+            Ref(h) -> self.heap.obj(h) match
+                BinIn(_, _, open) -> if open then Ok(h) else Err(self.error_obj(s"$who: the port is closed", [p]))
+                _ -> Err(self.bad(who, "a binary input port", p))
+            else Err(self.bad(who, "a binary input port", p))
+
+    private bin_out(*self, a: []const Value, i: usize, who: string) -> Result[Buf[u8], Value]
+        val p = if a.len > i then a[i] else self.param_value(self.cur_out)
+
+        p match
+            Ref(h) -> self.heap.obj(h) match
+                BinOut(b, open) -> if open then Ok(b) else Err(self.error_obj(s"$who: the port is closed", [p]))
+                _ -> Err(self.bad(who, "a binary output port", p))
+            else Err(self.bad(who, "a binary output port", p))
+
+    // The next byte of the binary input port `h`, consumed if `take`.
+    private next_byte(*self, h: u32, take: bool) -> Value
+        self.heap.obj(h) match
+            BinIn(b, pos, open) ->
+                if pos >= b.len() then return Eof
+                if take then self.heap.set_obj(h, BinIn(b, pos + 1, open))
+                Fix(long(b[pos]))
+            else Eof
+
+    register_binary(*self)
+        self.reg("open-input-bytevector", 1, 1, (it, a) ->
+            var b: Buf[u8] = buf()
+
+            b.extend(it.want_bytes(a[0], "open-input-bytevector")?.view())
+            Ok(it.heap.alloc(BinIn(b, 0, true))))
+        self.reg("open-output-bytevector", 0, 0, (it, a) -> Ok(it.heap.alloc(BinOut(buf(), true))))
+        self.reg("get-output-bytevector", 1, 1, (it, a) -> a[0] match
+            Ref(h) -> it.heap.obj(h) match
+                BinOut(b, _) -> Ok(it.heap.alloc(Bytes(b.copy())))
+                _ -> Err(it.bad("get-output-bytevector", "a bytevector output port", a[0]))
+            else Err(it.bad("get-output-bytevector", "a bytevector output port", a[0])))
+        self.reg("read-u8", 0, 1, (it, a) -> Ok(it.next_byte(it.bin_in(a, 0, "read-u8")?, true)))
+        self.reg("peek-u8", 0, 1, (it, a) -> Ok(it.next_byte(it.bin_in(a, 0, "peek-u8")?, false)))
+        self.reg("u8-ready?", 0, 1, (it, a) ->
+            it.bin_in(a, 0, "u8-ready?")?
+            Ok(Bool(true)))
+        self.reg("read-bytevector", 1, 2, (it, a) ->
+            val k = it.want_index(a[0], "read-bytevector")?
+            val h = it.bin_in(a, 1, "read-bytevector")?
+
+            if k > 0 && it.next_byte(h, false) == Eof then return Ok(Eof)
+
+            var out: Buf[u8] = buf()
+
+            while out.len() < k
+                it.next_byte(h, true) match
+                    Fix(n) -> out.push(u8(n))
+                    else break
+
+            Ok(it.heap.alloc(Bytes(out))))
+        self.reg("read-bytevector!", 2, 4, (it, a) ->
+            val into = it.want_bytes(a[0], "read-bytevector!")?
+            val h = it.bin_in(a, 1, "read-bytevector!")?
+            val (s, e) = it.range(a, 2, into.len(), "read-bytevector!")?
+
+            if e > s && it.next_byte(h, false) == Eof then return Ok(Eof)
+
+            var i = s
+
+            while i < e
+                it.next_byte(h, true) match
+                    Fix(n) -> into[i] = u8(n)
+                    else break
+
+                i += 1
+
+            Ok(Fix(long(i - s))))
+        self.reg("write-u8", 1, 2, (it, a) ->
+            val byte = it.want_byte(a[0], "write-u8")?
+
+            it.bin_out(a, 1, "write-u8")?.push(byte)
+            Ok(Unspec))
+        self.reg("write-bytevector", 1, 4, (it, a) ->
+            val bv = it.want_bytes(a[0], "write-bytevector")?
+            val out = it.bin_out(a, 1, "write-bytevector")?
+            val (s, e) = it.range(a, 2, bv.len(), "write-bytevector")?
+
+            out.extend(bv.view()[s..<e])
+            Ok(Unspec))
+    end register_binary
 end Interp

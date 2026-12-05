@@ -1,0 +1,65 @@
+module sh.sysl.scheme
+@tests
+
+// Characters, strings, vectors, bytevectors, lists, symbols, and the ports.
+
+@test
+txt_characters()
+    assert_eq(evs(["(list (char-upcase #\\ä) (char-downcase #\\Σ) (char-foldcase #\\A))", "(list (char<? #\\a #\\b #\\c) (char-ci=? #\\a #\\A) (char<? #\\b #\\a))",
+        "(list (char-alphabetic? #\\λ) (char-numeric? #\\5) (char-whitespace? #\\tab) (char-upper-case? #\\a))", "(list (digit-value #\\7) (digit-value #\\x0664) (digit-value #\\a))",
+        "(integer->char 955)", "(integer->char #xD800)"]),
+        "(#\\Ä #\\σ #\\a) | (#t #t #f) | (#t #t #t #f) | (7 4 #f) | #\\λ | !error: integer->char: a Unicode scalar value expected 55296")
+
+@test
+txt_strings_are_mutable_code_point_buffers()
+    assert_eq(evs(["(let ((s (make-string 3 #\\-))) (string-set! s 1 #\\λ) s)", "(string-length \"λx\")", "(string-ref \"aλb\" 1)",
+        "(substring \"hello\" 1 3)", "(string-copy \"hello\" 2)", "(let ((s (string-copy \"abcde\"))) (string-copy! s 1 s 0 3) s)",
+        "(let ((s (make-string 4 #\\a))) (string-fill! s #\\z 1 3) s)", "(string->list \"abc\" 1)", "(list->string (list #\\a #\\b))",
+        "(string-upcase \"straße\")", "(string-foldcase \"Straße\")", "(string<? \"abc\" \"abd\" \"b\")", "(string-ci=? \"ABC\" \"abc\")",
+        "(string-ref \"abc\" 3)", "(string->utf8 \"λ\")", "(utf8->string #u8(206 187 33))"]),
+        "\"-λ-\" | 2 | #\\λ | \"el\" | \"llo\" | \"aabce\" | \"azza\" | (#\\b #\\c) | \"ab\" | \"STRASSE\" | \"strasse\" | #t | #t | !error: string-ref: index out of range 3 | #u8(206 187) | \"λ!\"")
+    // A literal is a fresh object each time it is copied, and `string-set!` on a copy leaves it be.
+    assert_eq(ev("(define (f) (string-copy \"ab\")) (let ((a (f))) (string-set! a 0 #\\z) (list a (f)))"), "(\"zb\" \"ab\")")
+
+@test
+txt_vectors_and_bytevectors()
+    assert_eq(evs(["(vector-ref #(1 2 3) 2)", "(let ((v (make-vector 3 0))) (vector-set! v 0 'x) v)", "(vector->list #(1 2 3) 1 2)",
+        "(vector-copy #(1 2 3) 1)", "(vector-append #(1) #(2 3))", "(let ((v (vector 1 2 3 4 5))) (vector-copy! v 0 v 2) v)",
+        "(vector-fill! (make-vector 2) 'z)", "(vector->string #(#\\a #\\b))", "(string->vector \"ab\")",
+        "(let ((b (make-bytevector 3 1))) (bytevector-u8-set! b 0 255) b)", "(bytevector-append #u8(1) #u8(2))", "(bytevector-copy #u8(1 2 3) 1 2)",
+        "(bytevector-u8-set! (bytevector 1) 0 256)"]),
+        "3 | #(x 0 0) | (2) | #(2 3) | #(1 2 3) | #(3 4 5 4 5) | #<unspecified> | \"ab\" | #(#\\a #\\b) | #u8(255 1 1) | #u8(1 2) | #u8(2) | !error: bytevector-u8-set!: a byte expected 256")
+
+@test
+txt_lists()
+    assert_eq(evs(["(append '(1) '(2 3) '() '(4 . 5))", "(append)", "(append '() 'a)", "(reverse '(1 (2 3) 4))", "(list-tail '(1 2 3 4) 2)",
+        "(list-ref '(a b c) 1)", "(let ((l (list 1 2))) (list-set! l 1 'x) l)", "(length '(1 2 3))", "(list? '(1 . 2))",
+        "(let ((l (list 1))) (set-cdr! l l) (list? l))", "(memq 'c '(a b c d))", "(memv 101 '(100 101 102))", "(member '(a) '(b (a) c))",
+        "(assv 5 '((2 3) (5 7)))", "(list-copy '(1 2 . 3))", "(make-list 2 'x)", "(cadr '(1 2 3))", "(cdddr '(1 2 3 4))", "(length '(1 . 2))"]),
+        "(1 2 3 4 . 5) | () | a | (4 (2 3) 1) | (3 4) | b | (1 x) | 3 | #f | #f | (c d) | (101 102) | ((a) c) | (5 7) | (1 2 . 3) | (x x) | 2 | (4) | !error: length: a list expected (1 . 2)")
+
+@test
+txt_equivalence()
+    assert_eq(evs(["(list (eq? 'a 'a) (eq? '() '()) (eq? (list 1) (list 1)) (eqv? 2.0 2.0) (eqv? 100000000000000000000 100000000000000000000) (eqv? 1 1.0) (eqv? \"\" \"\"))",
+        "(list (equal? '(1 #(2 \"x\")) (list 1 (vector 2 \"x\"))) (equal? 1/2 0.5) (equal? (make-bytevector 2 1) #u8(1 1)))",
+        "(let ((a (list 1 2)) (b (list 1 2))) (set-cdr! (cdr a) a) (set-cdr! (cdr b) b) (equal? a b))"]),
+        "(#t #t #f #t #t #f #f) | (#t #f #t) | #t")
+
+@test
+txt_symbols()
+    assert_eq(evs(["(symbol->string 'abc)", "(string->symbol \"x y\")", "(symbol=? 'a 'a 'a)", "(eq? (string->symbol \"q\") 'q)", "(symbol? (gensym))", "(eq? (gensym) (gensym))"]),
+        "\"abc\" | |x y| | #t | #t | #t | #f")
+
+@test
+txt_string_ports_and_reading_text()
+    assert_eq(evs(["(let ((p (open-input-string \"ab\\ncd\"))) (list (read-char p) (peek-char p) (read-line p) (read-line p) (eof-object? (read-line p))))",
+        "(read-string 3 (open-input-string \"abcdef\"))", "(let ((o (open-output-string))) (write 'x o) (write-char #\\y o) (write-string \"zw\" o 1) (newline o) (get-output-string o))",
+        "(let ((p (open-input-string \"x\"))) (close-port p) (input-port-open? p))", "(list (input-port? (open-input-string \"\")) (output-port? (open-input-string \"\")) (textual-port? (open-output-string)))"]),
+        "(#\\a #\\b \"b\" \"cd\" #t) | \"abc\" | \"xyw\\n\" | #f | (#t #f #t)")
+
+@test
+txt_binary_ports()
+    assert_eq(evs(["(let ((p (open-input-bytevector #u8(1 2 3)))) (list (read-u8 p) (peek-u8 p) (read-bytevector 5 p) (eof-object? (read-u8 p))))",
+        "(let ((o (open-output-bytevector))) (write-u8 7 o) (write-bytevector #u8(1 2 3) o 1) (get-output-bytevector o))",
+        "(binary-port? (open-input-bytevector #u8()))"]),
+        "(1 2 #u8(2 3) #t) | #u8(7 2 3) | #t")

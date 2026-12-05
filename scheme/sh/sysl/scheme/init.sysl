@@ -28,6 +28,7 @@ new_interp(live: bool) -> Interp
     it.register_numbers()
     it.register_text()
     it.register_io()
+    it.register_binary()
 
     it.console = it.heap.alloc(OutPort(buf(), true, true, ""))
     it.console_in = it.heap.alloc(InPort(buf(), 0, true))
@@ -63,6 +64,32 @@ impl Interp
         self.execute_forms(l) match
             Ok(v) -> Ok(v)
             Err(obj) -> Err(self.error_report(obj))
+
+    // Runs the forms of `src` one by one, each to its end; an error one of them leaves unhandled is
+    // written to the console (`error: …`) and the next form runs. Answers how many forms failed so, or
+    // the reader's error if the text does not read.
+    run_text_continuing(*self, src: string) -> Result[int, string]
+        var r = reader_of(code_points(src.bytes))
+        var failed = 0
+
+        loop
+            val d = self.read_datum(&r) match
+                Ok(Some(d)) -> d
+                Ok(None) -> return Ok(failed)
+                Err(e) -> return Err(s"read error: $e")
+
+            self.eval_datum(d) match
+                Ok(_) -> ()
+                Err(e) ->
+                    failed += 1
+
+                    val h = self.console match
+                        Ref(h) -> h
+                        else 0
+
+                    self.port_write(h, s"$e\n".bytes)
+
+            if self.exit_code.is_some() then return Ok(failed)
 
     // Evaluates one datum at the top level.
     eval_datum(*self, d: Value) -> Result[Value, string]

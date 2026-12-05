@@ -1,0 +1,106 @@
+module sh.sysl.scheme
+@tests
+
+// Proper tail calls, deep recursion, continuations, dynamic-wind, exceptions, and the procedures
+// that call procedures.
+
+@test
+ctl_tail_calls_run_in_constant_space()
+    // A loop of ten million iterations: the continuation is as deep at the last iteration as at the
+    // first, measured at the same point of the body.
+    assert_eq(ev("(let loop ((i 0) (d0 #f)) (let ((d (%depth))) (if (= i 10000000) (- d d0) (loop (+ i 1) (or d0 d)))))"), "0")
+    // Through `cond`, `and`, `or`, `when`, `case` and `apply`, and between two procedures.
+    assert_eq(ev("(define d0 #f) (define (f n) (let ((d (%depth))) (if (not d0) (set! d0 d)) (cond ((= n 0) (- d d0)) (else (and #t (or #f (when #t (case 1 ((1) (apply g (list (- n 1)))))))))))) (define (g n) (f n)) (f 100000)"), "0")
+    // A tail call made from `call/cc`'s receiver.
+    assert_eq(ev("(let loop ((i 0) (d0 #f)) (let ((d (%depth))) (if (= i 100000) (- d d0) (call/cc (lambda (k) (loop (+ i 1) (or d0 d)))))))"), "0")
+
+@test
+ctl_a_non_tail_call_grows_the_continuation()
+    // The same loop with the call not in tail position: the depth is the iteration count's.
+    assert_eq(ev("(define d (%depth)) (define (f n) (if (= n 0) (%depth) (+ 0 (f (- n 1))))) (> (- (f 1000) d) 1000)"), "#t")
+
+@test
+ctl_deep_recursion_lives_on_the_heap_not_the_c_stack()
+    assert_eq(ev("(define (count n) (if (= n 0) 0 (+ 1 (count (- n 1))))) (count 1000000)"), "1000000")
+    assert_eq(ev("(define (build n) (if (= n 0) '() (cons n (build (- n 1))))) (length (build 500000))"), "500000")
+    assert_eq(ev("(length (map (lambda (x) x) (make-list 500000 1)))"), "500000")
+
+@test
+ctl_call_cc_escapes()
+    assert_eq(ev("(call/cc (lambda (k) (for-each (lambda (x) (if (negative? x) (k x))) '(54 0 37 -3 245 19)) #t))"), "-3")
+    assert_eq(ev("(+ 1 (call-with-current-continuation (lambda (k) (+ 10 (k 5)))))"), "6")
+
+@test
+ctl_call_cc_is_re_entrant()
+    // Re-entering a continuation after its extent has ended, more than once.
+    assert_eq(ran("(define r '()) (define k #f) (set! r (cons (call/cc (lambda (c) (set! k c) 0)) r)) (if (< (length r) 4) (k (length r))) (write r)"), "(3 2 1 0)")
+    // A generator: each call resumes inside the walk where the last one left it.
+    assert_eq(ev("(define (make-gen lst) (define return #f) (define (gen) (call/cc (lambda (r) (set! return r) (for-each (lambda (x) (call/cc (lambda (next) (set! gen (lambda () (call/cc (lambda (r2) (set! return r2) (next #f))))) (return x)))) lst) (return 'done)))) (lambda () (gen))) (define g (make-gen '(a b c))) (let* ((x (g)) (y (g)) (z (g)) (w (g))) (list x y z w))"), "(a b c done)")
+
+@test
+ctl_dynamic_wind_runs_before_and_after_on_every_entry_and_exit()
+    assert_eq(ev("(let ((path '()) (c #f)) (let ((add (lambda (s) (set! path (cons s path))))) (dynamic-wind (lambda () (add 'connect)) (lambda () (add (call/cc (lambda (c0) (set! c c0) 'talk1)))) (lambda () (add 'disconnect))) (if (< (length path) 4) (c 'talk2) (reverse path))))"),
+        "(connect talk1 disconnect connect talk2 disconnect)")
+    // An escape out of nested winds runs the afters innermost first.
+    assert_eq(ran("(call/cc (lambda (k) (dynamic-wind (lambda () (display 1)) (lambda () (dynamic-wind (lambda () (display 2)) (lambda () (k 0)) (lambda () (display 3)))) (lambda () (display 4)))))"), "1234")
+    // The value of the thunk is the value of the whole.
+    assert_eq(ev("(dynamic-wind (lambda () #f) (lambda () 'v) (lambda () 'ignored))"), "v")
+
+@test
+ctl_exit_runs_the_outstanding_afters()
+    var it = new_interp(false)
+
+    it.run_text("(dynamic-wind (lambda () #f) (lambda () (exit 7)) (lambda () (display 'after)))") match
+        Ok(_) -> ()
+        Err(e) -> panic(e)
+
+    assert_eq(it.take_console(), "after")
+    assert_eq(it.exit_code, Some(7))
+
+@test
+ctl_raise_and_handlers()
+    assert_eq(ev("(with-exception-handler (lambda (e) 42) (lambda () (+ (raise-continuable 'c) 1)))"), "43")
+    assert_eq(ev("(call/cc (lambda (k) (with-exception-handler (lambda (e) (k (list 'caught e))) (lambda () (raise 'boom)))))"), "(caught boom)")
+    // A handler that returns from `raise` is itself an error, raised in the outer handler's context.
+    assert_eq(ev("(guard (e (#t (error-object-message e))) (with-exception-handler (lambda (e) 'returned) (lambda () (raise 'x))))"), "\"a handler returned from a non-continuable raise\"")
+    // Each handler runs with the outer handlers in force.
+    assert_eq(ev("(guard (e (#t (list 'outer e))) (with-exception-handler (lambda (e) (raise (list 'inner e))) (lambda () (raise 1))))"), "(outer (inner 1))")
+    assert_eq(ev("(raise 'nobody)"), "!error: uncaught exception: nobody")
+
+@test
+ctl_guard_clauses_and_reraise()
+    assert_eq(evs(["(guard (e ((symbol? e) (list 'sym e)) ((string? e) 'str)) (raise 'x))", "(guard (e ((assq 'a e) => cdr) ((assq 'b e))) (raise (list (cons 'a 42))))",
+        "(guard (e ((assq 'a e) => cdr) ((assq 'b e))) (raise (list (cons 'b 23))))", "(guard (e (#f 'no)) 'fine)",
+        "(guard (e ((string? e) 'outer)) (guard (e ((number? e) 'inner)) (raise \"s\")))"]),
+        "(sym x) | 42 | (b . 23) | fine | outer")
+    assert_eq(ev("(guard (e ((number? e) e)) (raise 'unhandled))"), "!error: uncaught exception: unhandled")
+
+@test
+ctl_errors_from_primitives_are_error_objects()
+    assert_eq(ev("(guard (e ((error-object? e) (list (error-object-message e) (error-object-irritants e)))) (car 5))"), "(\"car: a pair expected\" (5))")
+    assert_eq(ev("(guard (e ((error-object? e) (error-object-message e))) (vector-ref (vector 1) 3))"), "\"vector-ref: index out of range\"")
+    assert_eq(ev("(guard (e ((file-error? e) 'file)) (open-input-file \"/no/such/file\"))"), "file")
+    assert_eq(ev("(error \"bad thing:\" 1 'two \"three\")"), "!error: bad thing: 1 two \"three\"")
+    assert_eq(ev("(undefined-variable)"), "!error: unbound variable: undefined-variable")
+    assert_eq(ev("(set! undefined-variable 1)"), "!error: set!: unbound variable: undefined-variable")
+    assert_eq(ev("((lambda (x) x))"), "!error: wrong number of arguments: 1 expected, 0 given anonymous")
+    assert_eq(ev("(5 1)"), "!error: not a procedure 5")
+
+@test
+ctl_apply_eval_and_procedures_of_procedures()
+    assert_eq(evs(["(apply + 1 2 '(3 4))", "(apply list '())", "(eval '(* 6 7) (interaction-environment))", "(eval '(begin (define zz 5) zz))",
+        "(map + '(1 2 3) '(10 20))", "(let ((n 0)) (for-each (lambda (x y) (set! n (+ n (* x y)))) '(1 2) '(3 4)) n)",
+        "(vector-map * #(1 2) #(3 4))", "(string-map char-upcase \"abc\")", "(member 2.0 '(1 2 3) =)", "(assoc 'b '((a 1) (b 2)))"]),
+        "10 | () | 42 | 5 | (11 22) | 11 | #(3 8) | \"ABC\" | (2 3) | (b 2)")
+
+@test
+ctl_promises()
+    assert_eq(ran("(define p (delay (begin (display \"once \") 1))) (display (+ (force p) (force p)))"), "once 2")
+    assert_eq(ev("(define (stream-from n) (delay-force (if (= n 100000) (delay n) (stream-from (+ n 1))))) (force (stream-from 0))"), "100000")
+    assert_eq(ev("(list (force 5) (promise? (make-promise 1)) (force (make-promise 2)))"), "(5 #t 2)")
+
+@test
+ctl_parameters()
+    assert_eq(ev("(define p (make-parameter 10 (lambda (x) (* x 2)))) (list (p) (parameterize ((p 3)) (p)) (p))"), "(20 6 20)")
+    assert_eq(ev("(define p (make-parameter 1)) (define k #f) (define r '()) (parameterize ((p 2)) (call/cc (lambda (c) (set! k c))) (set! r (cons (p) r))) (if (< (length r) 2) (k #f)) (cons (p) r)"), "(1 2 2)")
+    assert_eq(ran("(define o (open-output-string)) (parameterize ((current-output-port o)) (display \"hidden\")) (display (get-output-string o))"), "hidden")

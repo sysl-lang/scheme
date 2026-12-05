@@ -182,8 +182,9 @@ impl Interp
 
         Err(s"no syntax-rules pattern matches ${self.show(self.strip(form), true)}")
 
+    // A literal named like the ellipsis is a literal (R7RS § 4.3.2).
     private is_ellipsis(self, m: &Macro, v: Value) -> bool = v match
-        Sym(id) -> id == m.ellipsis || self.strip_sym(id) == self.strip_sym(m.ellipsis)
+        Sym(id) -> !self.is_literal(m, id) && (id == m.ellipsis || self.strip_sym(id) == self.strip_sym(m.ellipsis))
         else false
 
     private is_literal(self, m: &Macro, id: u32) -> bool

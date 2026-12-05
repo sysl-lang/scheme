@@ -382,14 +382,14 @@ impl Interp
         val a2 = if n > 2 then self.vals[b + 3] else Unspec
 
         if id == C_APPLY
-            if n < 1 then return Err(self.error_value("apply: no procedure", []))
+            if n < 2 then return Err(self.error_value("apply: a procedure and a list expected", []))
 
             // `(apply f a ... list)`: the list spread onto the stack.
             var spread: Buf[Value] = buf()
 
             for i in b + 1..<self.vals.len() do spread.push(self.vals[i])
 
-            val last = if spread.len() > 1 then spread.pop().unwrap_or(Nil) else Nil
+            val last = spread.pop().unwrap_or(Nil)
             val tail = self.list_items(last) match
                 Some(t) -> t
                 None -> return Err(self.error_value("apply: the last argument is not a list", [last]))

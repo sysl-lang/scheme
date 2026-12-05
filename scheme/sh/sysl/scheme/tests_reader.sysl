@@ -1,0 +1,86 @@
+module sh.sysl.scheme
+@tests
+
+// The reader: every datum syntax, written back by `write`.
+
+@test
+rdr_lists_and_dotted_pairs_and_brackets()
+    assert_eq(ev("'(1 2 3)"), "(1 2 3)")
+    assert_eq(ev("'(1 . 2)"), "(1 . 2)")
+    assert_eq(ev("'(1 2 . 3)"), "(1 2 . 3)")
+    assert_eq(ev("'[a (b) . c]"), "(a (b) . c)")
+    assert_eq(ev("'()"), "()")
+    assert_eq(ev("'(a . (b . (c . ())))"), "(a b c)")
+
+@test
+rdr_quotation_abbreviations_read_and_write_back()
+    assert_eq(ev("''a"), "'a")
+    assert_eq(ev("'`(a ,b ,@c)"), "`(a ,b ,@c)")
+    assert_eq(ev("(car ''a)"), "quote")
+    // A list that only looks like a quotation (two elements after quote) is written as a list.
+    assert_eq(ev("'(quote a b)"), "(quote a b)")
+
+@test
+rdr_strings_and_their_escapes()
+    assert_eq(ev("\"a\\nb\\t\\\"q\\\"\\\\\""), "\"a\\nb\\t\\\"q\\\"\\\\\"")
+    assert_eq(ev("(string-length \"\\x41;\\x3bb;\")"), "2")
+    assert_eq(ev("(string->list \"\\x41;\\x3bb;\")"), "(#\\A #\\λ)")
+    // A line continuation: the backslash, the newline and the blanks around it vanish.
+    assert_eq(ev("\"ab\\\n     cd\""), "\"abcd\"")
+    assert_eq(ev("(string-length \"\\a\\b\\0\")"), "3")
+
+@test
+rdr_characters_by_name_hex_and_self()
+    assert_eq(ev("(list #\\a #\\space #\\newline #\\x41 #\\tab #\\( #\\x)"), "(#\\a #\\space #\\newline #\\A #\\tab #\\( #\\x)")
+    assert_eq(ev("(char->integer #\\alarm)"), "7")
+    assert_eq(ev("(char->integer #\\null)"), "0")
+    assert_eq(ev("(char->integer #\\λ)"), "955")
+    assert_eq(ev("#\\nosuchname"), "!read error: unknown character name '#\\nosuchname'")
+
+@test
+rdr_booleans_vectors_bytevectors()
+    assert_eq(ev("(list #t #f #true #false)"), "(#t #f #t #f)")
+    assert_eq(ev("#(1 #(2) \"x\")"), "#(1 #(2) \"x\")")
+    assert_eq(ev("#u8(0 255 7)"), "#u8(0 255 7)")
+    assert_eq(ev("#u8(256)"), "!read error: a bytevector holds bytes 0..255")
+
+@test
+rdr_numbers_of_every_kind()
+    assert_eq(ev("(list 42 -7 +5 1.5 -0.25 1e3 #x1F #b101 #o17 #d10 1/2 -6/4 #e1.25 #i3/4)"), "(42 -7 5 1.5 -0.25 1000.0 31 5 15 10 1/2 -3/2 5/4 0.75)")
+    assert_eq(ev("(list +inf.0 -inf.0)"), "(+inf.0 -inf.0)")
+    assert_eq(ev("(nan? +nan.0)"), "#t")
+    assert_eq(ev("123456789012345678901234567890"), "123456789012345678901234567890")
+    assert_eq(ev("#x-FFFFFFFFFFFFFFFFFF"), "-4722366482869645213695")
+
+@test
+rdr_symbols_plain_barred_and_folded()
+    assert_eq(ev("'hello-World!"), "hello-World!")
+    assert_eq(ev("(symbol->string '|a b|)"), "\"a b\"")
+    assert_eq(ev("(eq? 'abc '|abc|)"), "#t")
+    assert_eq(ev("#!fold-case 'ABC"), "abc")
+    assert_eq(ev("#!fold-case #!no-fold-case 'ABC"), "ABC")
+    assert_eq(ev("'(+ - ... ->x <=?)"), "(+ - ... ->x <=?)")
+
+@test
+rdr_comments_of_all_three_kinds()
+    assert_eq(ev("; a line\n'(1 #| block #| nested |# |# 2 #;(skipped datum) 3)"), "(1 2 3)")
+    assert_eq(ev("#| open"), "!read error: a #| comment is not closed")
+
+@test
+rdr_datum_labels_make_shared_and_circular_structure()
+    assert_eq(ev("(let ((x '(#0=(a) #0#))) (eq? (car x) (cadr x)))"), "#t")
+    assert_eq(ev("'#0=(1 2 . #0#)"), "#0=(1 2 . #0#)")
+    assert_eq(ev("(let ((v '#1=#(1 #1#))) (eq? v (vector-ref v 1)))"), "#t")
+    assert_eq(ev("'#5#"), "!read error: datum label #5# is not defined")
+
+@test
+rdr_errors_are_reported_not_trapped()
+    assert_eq(ev("(1 2"), "!read error: a list is not closed")
+    assert_eq(ev(")"), "!read error: unexpected ')'")
+    assert_eq(ev("'(1 . 2 3)"), "!read error: more than one datum after '.'")
+    assert_eq(ev("\"abc"), "!read error: a string is not closed")
+
+@test
+rdr_read_from_a_string_port()
+    assert_eq(ev("(define p (open-input-string \"(a . b) 42 \\\"s\\\"\")) (list (read p) (read p) (read p) (eof-object? (read p)))"), "((a . b) 42 \"s\" #t)")
+    assert_eq(ev("(guard (e ((read-error? e) 'bad)) (read (open-input-string \"(1 2\")))"), "bad")

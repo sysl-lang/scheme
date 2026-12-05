@@ -388,7 +388,11 @@ impl Interp
 
         if r != 10 || !is_decimal(b) then return None
 
-        parse_real(t) match
+        var norm: Buf[u8] = buf()
+
+        for c in b do norm.push(if is_exponent_marker(c) then u8('e') else c)
+
+        parse_real(string_of_bytes(norm)) match
             Ok(x) -> Some(Flo(x))
             Err(_) -> None
 
@@ -408,7 +412,7 @@ impl Interp
         var scale: long = 0
         var seen_dot = false
 
-        while i < b.len && b[i] != u8('e') && b[i] != u8('E')
+        while i < b.len && !is_exponent_marker(b[i])
             if b[i] == u8('.')
                 seen_dot = true
             else
@@ -455,6 +459,12 @@ private parse_int_text(t: string, radix: int) -> Option[BigInt]
 private digit_value(c: u8) -> int =
     if c >= u8('0') && c <= u8('9') then int(c - u8('0')) elif c >= u8('a') && c <= u8('z') then int(c - u8('a')) + 10 elif c >= u8('A') && c <= u8('Z') then int(c - u8('A')) + 10 else -1
 
+// `e`, or one of the older markers `s` `f` `d` `l` R7RS still reads, in either case.
+private is_exponent_marker(c: u8) -> bool
+    val l = lower_cp(u32(c))
+
+    l == u32('e') || l == u32('s') || l == u32('f') || l == u32('d') || l == u32('l')
+
 // Whether `b` is a decimal real as R7RS writes one: a sign, digits with at most one point (at least
 // one digit), and an optional exponent.
 private is_decimal(b: []const u8) -> bool
@@ -476,7 +486,7 @@ private is_decimal(b: []const u8) -> bool
 
     if digits == 0 then return false
     if i == b.len then return true
-    if b[i] != u8('e') && b[i] != u8('E') then return false
+    if !is_exponent_marker(b[i]) then return false
 
     i += 1
 
@@ -490,15 +500,63 @@ private is_decimal(b: []const u8) -> bool
     true
 end is_decimal
 
-// A real as Scheme writes it: always with a point or an exponent, the infinities and NaN by name.
+// A real as Scheme writes it: always with a point or an exponent, the infinities and NaN by name,
+// the digits the shortest that read back.
 flo_text(x: f64) -> string
     if x.is_nan() then return "+nan.0"
     if x == f64.infinity() then return "+inf.0"
     if x == -f64.infinity() then return "-inf.0"
 
+    // sysl writes the shortest digits that read back, in plain notation; they are taken apart into
+    // the digits and where the point goes, and written plain between 1e-6 and 1e21 and in
+    // scientific notation outside, as most Schemes do.
     val t = s"$x"
+    val b = t.bytes
+    val neg = b.len > 0 && b[0] == u8('-')
+    var digits: Buf[u8] = buf()
+    var point: long = 0
+    var seen_point = false
 
-    for c in t.bytes
-        if c == u8('.') || c == u8('e') || c == u8('E') then return t
+    for i in (if neg then 1 else 0)..<b.len
+        if b[i] == u8('.')
+            seen_point = true
+        else
+            digits.push(b[i])
 
-    s"$t.0"
+            if !seen_point then point += 1
+
+    var lead: usize = 0
+
+    while lead < digits.len() && digits[lead] == u8('0') do lead += 1
+
+    point -= long(lead)
+
+    var end = digits.len()
+
+    while end > lead && digits[end - 1] == u8('0') do end -= 1
+
+    if end == lead then return if neg then "-0.0" else "0.0"
+
+    val d = string_of_bytes(digits.copy())[lead..<end]
+    val n = long(end - lead)
+    val exp = point - 1
+    val sign = if neg then "-" else ""
+
+    if exp >= 21 || exp < -6
+        val mant = if n == 1 then s"$d.0" else s"${d[0..<1]}.${d[1..<d.bytes.len]}"
+
+        return s"$sign${mant}e${if exp >= 0 then "+" else "-"}${if exp >= 0 then exp else -exp}"
+
+    if point <= 0
+        var zeros = ""
+
+        for _ in 0..<-point do zeros = s"${zeros}0"
+        return s"${sign}0.$zeros$d"
+
+    if point >= n
+        var zeros = ""
+
+        for _ in 0..<point - n do zeros = s"${zeros}0"
+        return s"$sign$d$zeros.0"
+
+    s"$sign${d[0..<usize(point)]}.${d[usize(point)..<d.bytes.len]}"
