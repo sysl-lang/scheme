@@ -1,0 +1,12 @@
+// A Scheme interpreter written in sysl. This repository is a workspace: the root compiles nothing of
+// its own and carries no `package` block. Its one member is:
+//
+// - **`scheme/`**, the library `scheme` (module `sh.sysl.scheme`): the reader, the printer, the
+//   numbers, the expander and compiler to a tree of nodes, the machine that runs the tree with an
+//   explicit continuation, the primitives, and the heap with its collector. Its command is
+//   `bin/scheme.sysl`: `scheme` for a REPL, `scheme prog.scm` to run a file. Its tests include the
+//   conformance programs under `tests/conformance/`, each run against its expected output.
+//
+//     sysl test .
+
+workspace = ["scheme"]

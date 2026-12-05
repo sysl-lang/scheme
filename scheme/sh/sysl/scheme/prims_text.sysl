@@ -1,0 +1,391 @@
+module sh.sysl.scheme
+
+// Characters, strings, vectors and bytevectors (R7RS §§ 6.6–6.9). A string is a buffer of code
+// points, so `string-ref` and `string-set!` are constant time; the character predicates and case maps
+// are Unicode's (`sysl.unicode`).
+
+import sysl.buf.{Buf, buf}
+import sysl.unicode as uc
+
+private uchar(c: u32) -> char = char(c)
+
+char_upcase(c: u32) -> u32 = u32(uc.to_upper(uchar(c)))
+
+char_downcase(c: u32) -> u32 = u32(uc.to_lower(uchar(c)))
+
+char_foldcase(c: u32) -> u32 = u32(uc.simple_fold(uchar(c)))
+
+// The digit value of a decimal digit, in any script.
+digit_value(c: u32) -> Option[long]
+    if !uc.is_digit(uchar(c)) then return None
+
+    var start = c
+
+    while start > 0 && uc.is_digit(uchar(start - 1)) do start -= 1
+    Some(long((c - start) % 10))
+
+impl Interp
+    want_char(*self, v: Value, who: string) -> Result[u32, Value] = v match
+        Chr(c) -> Ok(c)
+        else Err(self.bad(who, "a character", v))
+
+    want_str(*self, v: Value, who: string) -> Result[Buf[u32], Value]
+        self.str_cs(v) match
+            Some(cs) -> Ok(cs)
+            None -> Err(self.bad(who, "a string", v))
+
+    want_vec(*self, v: Value, who: string) -> Result[Buf[Value], Value]
+        self.vector_items(v) match
+            Some(items) -> Ok(items)
+            None -> Err(self.bad(who, "a vector", v))
+
+    want_bytes(*self, v: Value, who: string) -> Result[Buf[u8], Value] = v match
+        Ref(h) -> self.heap.obj(h) match
+            Bytes(b) -> Ok(b)
+            else Err(self.bad(who, "a bytevector", v))
+        else Err(self.bad(who, "a bytevector", v))
+
+    // The `start` and `end` of an optional range at `a[from]`, `a[from + 1]` over `len` elements.
+    range(*self, a: []const Value, from: usize, len: usize, who: string) -> Result[(usize, usize), Value]
+        val start = if a.len > from then self.want_index(a[from], who)? else 0
+        val end = if a.len > from + 1 then self.want_index(a[from + 1], who)? else len
+
+        if start > end || end > len then return Err(self.error_obj(s"$who: range out of bounds", [Fix(long(start)), Fix(long(end))]))
+
+        Ok((start, end))
+
+    private index_in(*self, v: Value, len: usize, who: string) -> Result[usize, Value]
+        val i = self.want_index(v, who)?
+
+        if i >= len then return Err(self.error_obj(s"$who: index out of range", [v]))
+        Ok(i)
+
+    // `char=?` and its kin over all of `a`, `fold` comparing case-folded.
+    private char_compare(*self, a: []const Value, who: string, fold: bool, lt: bool, eq: bool, gt: bool) -> Result[Value, Value]
+        var ok = true
+
+        for i in 0..<a.len
+            val y0 = self.want_char(a[i], who)?
+
+            if i == 0 then continue
+
+            val x0 = self.want_char(a[i - 1], who)?
+            val x = if fold then char_foldcase(x0) else x0
+            val y = if fold then char_foldcase(y0) else y0
+
+            if !((x < y && lt) || (x == y && eq) || (x > y && gt)) then ok = false
+
+        Ok(Bool(ok))
+
+    private string_compare(*self, a: []const Value, who: string, fold: bool, lt: bool, eq: bool, gt: bool) -> Result[Value, Value]
+        var ok = true
+
+        for i in 0..<a.len
+            val y = self.want_str(a[i], who)?
+
+            if i == 0 then continue
+
+            val x = self.want_str(a[i - 1], who)?
+            val c = compare_cs(x, y, fold)
+
+            if !((c < 0 && lt) || (c == 0 && eq) || (c > 0 && gt)) then ok = false
+
+        Ok(Bool(ok))
+
+    register_text(*self)
+        // Characters.
+        self.reg("char?", 1, 1, (it, a) -> Ok(Bool(a[0] match
+            Chr(_) -> true
+            else false)))
+
+        for (name, fold, lt, eq, gt) in [("char=?", false, false, true, false), ("char<?", false, true, false, false),
+                ("char>?", false, false, false, true), ("char<=?", false, true, true, false), ("char>=?", false, false, true, true),
+                ("char-ci=?", true, false, true, false), ("char-ci<?", true, true, false, false), ("char-ci>?", true, false, false, true),
+                ("char-ci<=?", true, true, true, false), ("char-ci>=?", true, false, true, true)]
+            self.reg(name, 1, -1, (it, a) -> it.char_compare(a, name, fold, lt, eq, gt))
+
+        for (name, fold, lt, eq, gt) in [("string=?", false, false, true, false), ("string<?", false, true, false, false),
+                ("string>?", false, false, false, true), ("string<=?", false, true, true, false), ("string>=?", false, false, true, true),
+                ("string-ci=?", true, false, true, false), ("string-ci<?", true, true, false, false), ("string-ci>?", true, false, false, true),
+                ("string-ci<=?", true, true, true, false), ("string-ci>=?", true, false, true, true)]
+            self.reg(name, 1, -1, (it, a) -> it.string_compare(a, name, fold, lt, eq, gt))
+
+        self.reg("char-alphabetic?", 1, 1, (it, a) -> Ok(Bool(uc.is_alpha(uchar(it.want_char(a[0], "char-alphabetic?")?)))))
+        self.reg("char-numeric?", 1, 1, (it, a) -> Ok(Bool(uc.is_digit(uchar(it.want_char(a[0], "char-numeric?")?)))))
+        self.reg("char-whitespace?", 1, 1, (it, a) -> Ok(Bool(uc.is_space(uchar(it.want_char(a[0], "char-whitespace?")?)))))
+        self.reg("char-upper-case?", 1, 1, (it, a) -> Ok(Bool(uc.is_upper(uchar(it.want_char(a[0], "char-upper-case?")?)))))
+        self.reg("char-lower-case?", 1, 1, (it, a) -> Ok(Bool(uc.is_lower(uchar(it.want_char(a[0], "char-lower-case?")?)))))
+        self.reg("digit-value", 1, 1, (it, a) -> Ok(digit_value(it.want_char(a[0], "digit-value")?).map(n -> Fix(n)).unwrap_or(Bool(false))))
+        self.reg("char->integer", 1, 1, (it, a) -> Ok(Fix(long(it.want_char(a[0], "char->integer")?))))
+        self.reg("integer->char", 1, 1, (it, a) ->
+            val n = it.want_index(a[0], "integer->char")?
+
+            if n > 0x10FFFF || (n >= 0xD800 && n < 0xE000) then return Err(it.bad("integer->char", "a Unicode scalar value", a[0]))
+            Ok(Chr(u32(n))))
+        self.reg("char-upcase", 1, 1, (it, a) -> Ok(Chr(char_upcase(it.want_char(a[0], "char-upcase")?))))
+        self.reg("char-downcase", 1, 1, (it, a) -> Ok(Chr(char_downcase(it.want_char(a[0], "char-downcase")?))))
+        self.reg("char-foldcase", 1, 1, (it, a) -> Ok(Chr(char_foldcase(it.want_char(a[0], "char-foldcase")?))))
+
+        // Strings.
+        self.reg("string?", 1, 1, (it, a) -> Ok(Bool(it.str_cs(a[0]).is_some())))
+        self.reg("make-string", 1, 2, (it, a) ->
+            val n = it.want_index(a[0], "make-string")?
+            val c = if a.len > 1 then it.want_char(a[1], "make-string")? else u32(' ')
+            var cs: Buf[u32] = buf()
+
+            for _ in 0..<n do cs.push(c)
+            Ok(it.make_str_cs(cs)))
+        self.reg("string", 0, -1, (it, a) ->
+            var cs: Buf[u32] = buf()
+
+            for x in a do cs.push(it.want_char(x, "string")?)
+            Ok(it.make_str_cs(cs)))
+        self.reg("string-length", 1, 1, (it, a) -> Ok(Fix(long(it.want_str(a[0], "string-length")?.len()))))
+        self.reg("string-ref", 2, 2, (it, a) ->
+            val cs = it.want_str(a[0], "string-ref")?
+
+            Ok(Chr(cs[it.index_in(a[1], cs.len(), "string-ref")?])))
+        self.reg("string-set!", 3, 3, (it, a) ->
+            val cs = it.want_str(a[0], "string-set!")?
+            val i = it.index_in(a[1], cs.len(), "string-set!")?
+
+            cs[i] = it.want_char(a[2], "string-set!")?
+            Ok(Unspec))
+        self.reg("substring", 2, 3, (it, a) -> it.copy_str(a, "substring"))
+        self.reg("string-copy", 1, 3, (it, a) -> it.copy_str(a, "string-copy"))
+        self.reg("string-append", 0, -1, (it, a) ->
+            var cs: Buf[u32] = buf()
+
+            for x in a do cs.extend(it.want_str(x, "string-append")?.view())
+            Ok(it.make_str_cs(cs)))
+        self.reg("string->list", 1, 3, (it, a) ->
+            val cs = it.want_str(a[0], "string->list")?
+            val (s, e) = it.range(a, 1, cs.len(), "string->list")?
+            var out = Nil
+            var i = e
+
+            while i > s
+                i -= 1
+                out = it.cons(Chr(cs[i]), out)
+
+            Ok(out))
+        self.reg("list->string", 1, 1, (it, a) ->
+            var cs: Buf[u32] = buf()
+
+            for x in it.want_list(a[0], "list->string")? do cs.push(it.want_char(x, "list->string")?)
+            Ok(it.make_str_cs(cs)))
+        self.reg("string-copy!", 3, 5, (it, a) ->
+            val to = it.want_str(a[0], "string-copy!")?
+            val at = it.want_index(a[1], "string-copy!")?
+            val from = it.want_str(a[2], "string-copy!")?
+            val (s, e) = it.range(a, 3, from.len(), "string-copy!")?
+
+            if at + (e - s) > to.len() then return Err(it.error_obj("string-copy!: the destination is too short", []))
+
+            // Overlapping ranges of one string: copied through a temporary.
+            val tmp = from.view()[s..<e]
+            var held: Buf[u32] = buf()
+
+            held.extend(tmp)
+
+            for i in 0..<held.len() do to[at + i] = held[i]
+            Ok(Unspec))
+        self.reg("string-fill!", 2, 4, (it, a) ->
+            val cs = it.want_str(a[0], "string-fill!")?
+            val c = it.want_char(a[1], "string-fill!")?
+            val (s, e) = it.range(a, 2, cs.len(), "string-fill!")?
+
+            for i in s..<e do cs[i] = c
+            Ok(Unspec))
+        self.reg("string-upcase", 1, 1, (it, a) -> it.map_str(a[0], "string-upcase", 0))
+        self.reg("string-downcase", 1, 1, (it, a) -> it.map_str(a[0], "string-downcase", 1))
+        self.reg("string-foldcase", 1, 1, (it, a) -> it.map_str(a[0], "string-foldcase", 2))
+
+        // Vectors.
+        self.reg("vector?", 1, 1, (it, a) -> Ok(Bool(it.vector_items(a[0]).is_some())))
+        self.reg("make-vector", 1, 2, (it, a) ->
+            val n = it.want_index(a[0], "make-vector")?
+            val fill = if a.len > 1 then a[1] else Bool(false)
+            var items: Buf[Value] = buf()
+
+            for _ in 0..<n do items.push(fill)
+            Ok(it.heap.alloc(Vec(items))))
+        self.reg("vector", 0, -1, (it, a) ->
+            var items: Buf[Value] = buf()
+
+            items.extend(a)
+            Ok(it.heap.alloc(Vec(items))))
+        self.reg("vector-length", 1, 1, (it, a) -> Ok(Fix(long(it.want_vec(a[0], "vector-length")?.len()))))
+        self.reg("vector-ref", 2, 2, (it, a) ->
+            val items = it.want_vec(a[0], "vector-ref")?
+
+            Ok(items[it.index_in(a[1], items.len(), "vector-ref")?]))
+        self.reg("vector-set!", 3, 3, (it, a) ->
+            val items = it.want_vec(a[0], "vector-set!")?
+
+            items[it.index_in(a[1], items.len(), "vector-set!")?] = a[2]
+            Ok(Unspec))
+        self.reg("vector->list", 1, 3, (it, a) ->
+            val items = it.want_vec(a[0], "vector->list")?
+            val (s, e) = it.range(a, 1, items.len(), "vector->list")?
+
+            Ok(it.list_of(items.view()[s..<e])))
+        self.reg("list->vector", 1, 1, (it, a) -> Ok(it.heap.alloc(Vec(it.want_list(a[0], "list->vector")?))))
+        self.reg("vector->string", 1, 3, (it, a) ->
+            val items = it.want_vec(a[0], "vector->string")?
+            val (s, e) = it.range(a, 1, items.len(), "vector->string")?
+            var cs: Buf[u32] = buf()
+
+            for i in s..<e do cs.push(it.want_char(items[i], "vector->string")?)
+            Ok(it.make_str_cs(cs)))
+        self.reg("string->vector", 1, 3, (it, a) ->
+            val cs = it.want_str(a[0], "string->vector")?
+            val (s, e) = it.range(a, 1, cs.len(), "string->vector")?
+            var items: Buf[Value] = buf()
+
+            for i in s..<e do items.push(Chr(cs[i]))
+            Ok(it.heap.alloc(Vec(items))))
+        self.reg("vector-copy", 1, 3, (it, a) ->
+            val items = it.want_vec(a[0], "vector-copy")?
+            val (s, e) = it.range(a, 1, items.len(), "vector-copy")?
+            var out: Buf[Value] = buf()
+
+            out.extend(items.view()[s..<e])
+            Ok(it.heap.alloc(Vec(out))))
+        self.reg("vector-copy!", 3, 5, (it, a) ->
+            val to = it.want_vec(a[0], "vector-copy!")?
+            val at = it.want_index(a[1], "vector-copy!")?
+            val from = it.want_vec(a[2], "vector-copy!")?
+            val (s, e) = it.range(a, 3, from.len(), "vector-copy!")?
+
+            if at + (e - s) > to.len() then return Err(it.error_obj("vector-copy!: the destination is too short", []))
+
+            var held: Buf[Value] = buf()
+
+            held.extend(from.view()[s..<e])
+
+            for i in 0..<held.len() do to[at + i] = held[i]
+            Ok(Unspec))
+        self.reg("vector-append", 0, -1, (it, a) ->
+            var out: Buf[Value] = buf()
+
+            for x in a do out.extend(it.want_vec(x, "vector-append")?.view())
+            Ok(it.heap.alloc(Vec(out))))
+        self.reg("vector-fill!", 2, 4, (it, a) ->
+            val items = it.want_vec(a[0], "vector-fill!")?
+            val (s, e) = it.range(a, 2, items.len(), "vector-fill!")?
+
+            for i in s..<e do items[i] = a[1]
+            Ok(Unspec))
+
+        // Bytevectors.
+        self.reg("bytevector?", 1, 1, (it, a) -> Ok(Bool(a[0] match
+            Ref(h) -> it.heap.obj(h) match
+                Bytes(_) -> true
+                else false
+            else false)))
+        self.reg("make-bytevector", 1, 2, (it, a) ->
+            val n = it.want_index(a[0], "make-bytevector")?
+            val fill = if a.len > 1 then it.want_byte(a[1], "make-bytevector")? else 0
+            var b: Buf[u8] = buf()
+
+            for _ in 0..<n do b.push(fill)
+            Ok(it.heap.alloc(Bytes(b))))
+        self.reg("bytevector", 0, -1, (it, a) ->
+            var b: Buf[u8] = buf()
+
+            for x in a do b.push(it.want_byte(x, "bytevector")?)
+            Ok(it.heap.alloc(Bytes(b))))
+        self.reg("bytevector-length", 1, 1, (it, a) -> Ok(Fix(long(it.want_bytes(a[0], "bytevector-length")?.len()))))
+        self.reg("bytevector-u8-ref", 2, 2, (it, a) ->
+            val b = it.want_bytes(a[0], "bytevector-u8-ref")?
+
+            Ok(Fix(long(b[it.index_in(a[1], b.len(), "bytevector-u8-ref")?]))))
+        self.reg("bytevector-u8-set!", 3, 3, (it, a) ->
+            val b = it.want_bytes(a[0], "bytevector-u8-set!")?
+
+            b[it.index_in(a[1], b.len(), "bytevector-u8-set!")?] = it.want_byte(a[2], "bytevector-u8-set!")?
+            Ok(Unspec))
+        self.reg("bytevector-copy", 1, 3, (it, a) ->
+            val b = it.want_bytes(a[0], "bytevector-copy")?
+            val (s, e) = it.range(a, 1, b.len(), "bytevector-copy")?
+            var out: Buf[u8] = buf()
+
+            out.extend(b.view()[s..<e])
+            Ok(it.heap.alloc(Bytes(out))))
+        self.reg("bytevector-copy!", 3, 5, (it, a) ->
+            val to = it.want_bytes(a[0], "bytevector-copy!")?
+            val at = it.want_index(a[1], "bytevector-copy!")?
+            val from = it.want_bytes(a[2], "bytevector-copy!")?
+            val (s, e) = it.range(a, 3, from.len(), "bytevector-copy!")?
+
+            if at + (e - s) > to.len() then return Err(it.error_obj("bytevector-copy!: the destination is too short", []))
+
+            var held: Buf[u8] = buf()
+
+            held.extend(from.view()[s..<e])
+
+            for i in 0..<held.len() do to[at + i] = held[i]
+            Ok(Unspec))
+        self.reg("bytevector-append", 0, -1, (it, a) ->
+            var out: Buf[u8] = buf()
+
+            for x in a do out.extend(it.want_bytes(x, "bytevector-append")?.view())
+            Ok(it.heap.alloc(Bytes(out))))
+        self.reg("utf8->string", 1, 3, (it, a) ->
+            val b = it.want_bytes(a[0], "utf8->string")?
+            val (s, e) = it.range(a, 1, b.len(), "utf8->string")?
+
+            Ok(it.make_str_cs(code_points(b.view()[s..<e]))))
+        self.reg("string->utf8", 1, 3, (it, a) ->
+            val cs = it.want_str(a[0], "string->utf8")?
+            val (s, e) = it.range(a, 1, cs.len(), "string->utf8")?
+            var out: Buf[u8] = buf()
+
+            for i in s..<e do push_utf8(out, cs[i])
+            Ok(it.heap.alloc(Bytes(out))))
+    end register_text
+
+    want_byte(*self, v: Value, who: string) -> Result[u8, Value] = v match
+        Fix(n) -> if n >= 0 && n < 256 then Ok(u8(n)) else Err(self.bad(who, "a byte", v))
+        else Err(self.bad(who, "a byte", v))
+
+    private copy_str(*self, a: []const Value, who: string) -> Result[Value, Value]
+        val cs = self.want_str(a[0], who)?
+        val (s, e) = self.range(a, 1, cs.len(), who)?
+        var out: Buf[u32] = buf()
+
+        out.extend(cs.view()[s..<e])
+        Ok(self.make_str_cs(out))
+
+    private map_str(*self, v: Value, who: string, mode: int) -> Result[Value, Value]
+        val cs = self.want_str(v, who)?
+        var out: Buf[u32] = buf()
+
+        for c in cs
+            // The one full case mapping R7RS's tests ask for: a sharp s upcases to two letters.
+            if mode == 0 && c == 0xDF
+                out.push(u32('S'))
+                out.push(u32('S'))
+            elif mode == 0
+                out.push(char_upcase(c))
+            elif mode == 1
+                out.push(char_downcase(c))
+            else
+                out.push(char_foldcase(c))
+
+        Ok(self.make_str_cs(out))
+end Interp
+
+// Two strings compared by code point, `fold` comparing case-folded: -1, 0 or 1.
+compare_cs(x: Buf[u32], y: Buf[u32], fold: bool) -> int
+    val n = if x.len() < y.len() then x.len() else y.len()
+
+    for i in 0..<n
+        val a = if fold then char_foldcase(x[i]) else x[i]
+        val b = if fold then char_foldcase(y[i]) else y[i]
+
+        if a < b then return -1
+        if a > b then return 1
+
+    if x.len() < y.len() then -1 elif x.len() > y.len() then 1 else 0

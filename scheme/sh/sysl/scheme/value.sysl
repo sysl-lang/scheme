@@ -1,0 +1,170 @@
+module sh.sysl.scheme
+
+// The values a Scheme program handles, and the heap that holds the ones with identity.
+//
+// **A `Value` is one small word-pair with no counted payload**: the immediates (the empty list,
+// booleans, fixnums, flonums, characters, symbols, primitives) are held in it, and everything with
+// identity or mutable state is a handle into the interpreter's own heap — `Pair(h)` into the pair
+// space, `Ref(h)` into the object space. Copying a `Value` therefore takes no count, and the heap's
+// collector, not sysl's counts, decides when a Scheme object dies: a closure stored in its own
+// environment, a `letrec` of procedures that name each other and a list closed on itself with
+// `set-cdr!` are ordinary garbage to it (`gc.sysl`).
+
+import sysl.buf.{Buf, buf}
+import sysl.math.bigint.BigInt
+import sysl.math.rational.Rational
+
+// The handle that names nothing.
+val NONE: u32 = 0xFFFF_FFFF
+
+enum Value derives Eq
+    // The empty list.
+    Nil
+    // What a form with no useful value answers.
+    Unspec
+    // The contents of a variable not yet given a value (a `letrec` slot before its init).
+    Undef
+    // The end of a port.
+    Eof
+    // A parameter left out of an optional position.
+    Absent
+    Bool(b: bool)
+    // An exact integer that fits 64 bits; a larger one is a `Big` object.
+    Fix(n: long)
+    // An inexact real.
+    Flo(x: f64)
+    // A character, as its code point.
+    Chr(c: u32)
+    // A symbol, as its index in the symbol table.
+    Sym(id: u32)
+    // A primitive procedure, as its index in the primitive table.
+    Prim(id: u32)
+    // A pair in the pair space.
+    Pair(h: u32)
+    // Any other object, in the object space.
+    Ref(h: u32)
+
+// A compiled `lambda`: its required parameter count, whether it takes a rest list, how many slots
+// its frame has (the parameters, then the body's internal definitions), and its body.
+struct Lambda
+    name: u32
+    nreq: u32
+    rest: bool
+    nslots: u32
+    body: &Node
+
+// What kind of condition an error object is.
+val EK_ERROR: u8 = 0
+val EK_FILE: u8 = 1
+val EK_READ: u8 = 2
+
+// The kinds of procedure a record type makes.
+val RP_MAKE: u8 = 0
+val RP_TEST: u8 = 1
+val RP_GET: u8 = 2
+val RP_SET: u8 = 3
+
+// An object with identity, other than a pair.
+enum Obj
+    // A slot on the free list.
+    Free(next: u32)
+    // A mutable string of code points.
+    Str(cs: Buf[u32])
+    Vec(items: Buf[Value])
+    Bytes(b: Buf[u8])
+    // An exact integer beyond 64 bits.
+    Big(n: BigInt)
+    // An exact rational that is not an integer.
+    Rat(r: Rational)
+    Closure(lam: &Lambda, env: u32)
+    // A frame of variables and the frame around it (`NONE` at the outermost).
+    Env(slots: Buf[Value], parent: u32)
+    // A captured continuation: the machine's frames and value stack, and the dynamic state.
+    Cont(frames: Buf[Frame], vals: Buf[Value], winders: Value, handlers: Value)
+    // More or fewer than one value, as `values` answers them.
+    Values(items: Buf[Value])
+    // A condition raised by `error` or by a primitive.
+    Error(kind: u8, msg: Value, irritants: Value)
+    // A promise: done with its value, or not done with the thunk that makes it.
+    Promise(done: bool, v: Value)
+    // A parameter object: its value and its converter (`Absent` for none).
+    Param(v: Value, conv: Value)
+    // A record type: its name and field names.
+    RecType(name: Value, fields: Buf[u32])
+    Record(rtd: u32, fields: Buf[Value])
+    // A constructor, predicate, accessor or modifier of a record type.
+    RecProc(kind: u8, rtd: u32, idx: Buf[u32])
+    // A `case-lambda`: the procedures tried in order by arity.
+    CaseLam(procs: Buf[Value])
+    // A textual input port over code points.
+    InPort(cs: Buf[u32], pos: usize, open: bool)
+    // A textual output port: its bytes so far, and whether it is the console.
+    OutPort(b: Buf[u8], console: bool, open: bool, path: string)
+end Obj
+
+// The two spaces. Pairs live apart from the rest because they are most of what a program allocates:
+// a pair is two `Value`s in two parallel buffers, with no tag and nothing counted.
+struct Heap
+    cars: Buf[Value]
+    cdrs: Buf[Value]
+    pair_free: u32
+    objs: Buf[Obj]
+    obj_free: u32
+    // Allocations since the last collection; the machine collects at its next safe point once this
+    // passes `threshold`.
+    since_gc: usize
+    threshold: usize
+    live_pairs: usize
+    live_objs: usize
+    collections: usize
+end Heap
+
+new_heap() -> Heap = Heap(buf(), buf(), NONE, buf(), NONE, 0, 100_000, 0, 0, 0)
+
+impl Heap
+    cons(*self, a: Value, d: Value) -> Value
+        self.since_gc += 1
+        self.live_pairs += 1
+
+        if self.pair_free != NONE
+            val h = self.pair_free
+
+            self.pair_free = self.cdrs[usize(h)] match
+                Fix(n) -> u32(n)
+                else NONE
+            self.cars[usize(h)] = a
+            self.cdrs[usize(h)] = d
+            return Pair(h)
+
+        self.cars.push(a)
+        self.cdrs.push(d)
+        Pair(u32(self.cars.len() - 1))
+
+    alloc(*self, o: Obj) -> Value
+        self.since_gc += 1
+        self.live_objs += 1
+
+        if self.obj_free != NONE
+            val h = self.obj_free
+
+            self.obj_free = self.objs[usize(h)] match
+                Free(n) -> n
+                else NONE
+            self.objs[usize(h)] = o
+            return Ref(h)
+
+        self.objs.push(o)
+        Ref(u32(self.objs.len() - 1))
+
+    obj(self, h: u32) -> Obj = self.objs[usize(h)]
+
+    set_obj(*self, h: u32, o: Obj)
+        self.objs[usize(h)] = o
+end Heap
+
+// Whether `v` is a pair.
+is_pair(v: Value) -> bool = v match
+    Pair(_) -> true
+    else false
+
+is_true(v: Value) -> bool = v != Bool(false)

@@ -1,0 +1,504 @@
+module sh.sysl.scheme
+
+// The numeric tower: exact integers (a fixnum in 64 bits, a `BigInt` beyond), exact rationals, and
+// inexact reals as `f64`. There are no complex numbers.
+//
+// **Fixnum overflow promotes to a bignum rather than trapping**, so `(* 1.0 (fact 30))` and
+// `(expt 2 100)` mean what they mean in every Scheme that has the full exact tower, and so exact
+// arithmetic is closed: a result that fits 64 bits again is a fixnum again. The common case pays one
+// overflow flag (`checked_add` is LLVM's `with.overflow`).
+
+import sysl.buf.{Buf, buf}
+import sysl.math.bigint.BigInt
+import sysl.math.bigint as bi
+import sysl.math.rational.Rational
+import sysl.math.rational as rat
+import sysl.text.parse_real
+
+// A number taken out of its `Value`, so that one operation can be written once per level.
+enum Num
+    NFix(n: long)
+    NBig(b: BigInt)
+    NRat(r: Rational)
+    NFlo(x: f64)
+
+private level(n: Num) -> int = n match
+    NFix(_) -> 0
+    NBig(_) -> 1
+    NRat(_) -> 2
+    NFlo(_) -> 3
+
+private big_of(n: Num) -> BigInt = n match
+    NFix(k) -> bi.from_int(k)
+    NBig(b) -> b
+    NRat(r) -> r.numerator()
+    NFlo(x) -> bi.from_real(x).unwrap_or(bi.zero())
+
+private rat_of(n: Num) -> Rational = n match
+    NFix(k) -> rat.from_int(k)
+    NBig(b) -> rat.from_big(b)
+    NRat(r) -> r
+    NFlo(x) -> rat.from_real(x).unwrap_or(rat.zero())
+
+flo_of(n: Num) -> f64 = n match
+    NFix(k) -> f64(k)
+    NBig(b) -> bi.to_real(b)
+    NRat(r) -> rat.to_real(r)
+    NFlo(x) -> x
+
+// The operations `arith` knows.
+val OP_ADD: u8 = 0
+val OP_SUB: u8 = 1
+val OP_MUL: u8 = 2
+val OP_DIV: u8 = 3
+
+private flo_is_integer(x: f64) -> bool = x.is_finite() && x.floor() == x
+
+impl Interp
+    // The number `v` holds, if it is one.
+    num(self, v: Value) -> Option[Num] = v match
+        Fix(n) -> Some(NFix(n))
+        Flo(x) -> Some(NFlo(x))
+        Ref(h) -> self.heap.obj(h) match
+            Big(b) -> Some(NBig(b))
+            Rat(r) -> Some(NRat(r))
+            else None
+        else None
+
+    is_number(self, v: Value) -> bool = self.num(v).is_some()
+
+    // `n` as a value, in its smallest exact form.
+    num_value(*self, n: Num) -> Value = n match
+        NFix(k) -> Fix(k)
+        NFlo(x) -> Flo(x)
+        NBig(b) -> b.to_long() match
+            Some(k) -> Fix(k)
+            None -> self.heap.alloc(Big(b))
+        NRat(r) -> if r.is_integer() then self.num_value(NBig(r.numerator())) else self.heap.alloc(Rat(r))
+
+    // `a op b`, or `None` where an exact division is by zero.
+    arith(*self, op: u8, a: Num, b: Num) -> Option[Value]
+        val lv = if level(a) > level(b) then level(a) else level(b)
+
+        if lv == 0
+            val x = a match
+                NFix(k) -> k
+                else 0
+            val y = b match
+                NFix(k) -> k
+                else 0
+            val r = if op == OP_ADD
+                x.checked_add(y)
+            elif op == OP_SUB
+                x.checked_sub(y)
+            elif op == OP_MUL
+                x.checked_mul(y)
+            else
+                if y == 0 then return None
+                if x % y == 0 then x.checked_div(y) else None
+
+            r match
+                Some(k) -> return Some(Fix(k))
+                None -> ()
+
+            if op == OP_DIV then return Some(self.num_value(NRat(rat.ratio(x, y))))
+
+            return Some(self.big_arith(op, bi.from_int(x), bi.from_int(y)))
+
+        if lv == 3
+            val x = flo_of(a)
+            val y = flo_of(b)
+
+            return Some(Flo(if op == OP_ADD then x + y elif op == OP_SUB then x - y elif op == OP_MUL then x * y else x / y))
+
+        if lv == 1 && op != OP_DIV then return Some(self.big_arith(op, big_of(a), big_of(b)))
+
+        val x = rat_of(a)
+        val y = rat_of(b)
+
+        if op == OP_DIV && y.is_zero() then return None
+
+        val r = if op == OP_ADD then rat.add(x, y) elif op == OP_SUB then rat.sub(x, y) elif op == OP_MUL then rat.mul(x, y) else rat.div(x, y)
+
+        Some(self.num_value(NRat(r)))
+    end arith
+
+    private big_arith(*self, op: u8, x: BigInt, y: BigInt) -> Value
+        val r = if op == OP_ADD then bi.add(x, y) elif op == OP_SUB then bi.sub(x, y) else bi.mul(x, y)
+
+        self.num_value(NBig(r))
+
+    // `a` against `b`: -1, 0 or 1, or `None` where either is a NaN.
+    num_cmp(self, a: Num, b: Num) -> Option[int]
+        a match
+            NFix(x) ->
+                b match
+                    NFix(y) -> return Some(if x < y then -1 elif x > y then 1 else 0)
+                    else ()
+            else ()
+
+        if level(a) == 3 || level(b) == 3
+            val x = flo_of(a)
+            val y = flo_of(b)
+
+            if x.is_nan() || y.is_nan() then return None
+
+            // Two reals, or a real that is not finite: the float comparison is exact.
+            if (level(a) == 3 && level(b) == 3) || !x.is_finite() || !y.is_finite()
+                return Some(if x < y then -1 elif x > y then 1 else 0)
+
+            // An exact number against a finite real: compared exactly, so that `=` stays transitive.
+            return Some(rat.cmp(rat_of(a), rat_of(b)))
+
+        if level(a) <= 1 && level(b) <= 1 then return Some(bi.cmp(big_of(a), big_of(b)))
+
+        Some(rat.cmp(rat_of(a), rat_of(b)))
+
+    // Whether `n` is an integer (exact, or a real with no fraction).
+    num_is_integer(self, n: Num) -> bool = n match
+        NFix(_) | NBig(_) -> true
+        NRat(_) -> false
+        NFlo(x) -> flo_is_integer(x)
+
+    num_is_exact(self, n: Num) -> bool = level(n) < 3
+
+    // The sign of `n`: -1, 0 or 1 (0 for a NaN).
+    num_sign(self, n: Num) -> int = n match
+        NFix(k) -> if k < 0 then -1 elif k > 0 then 1 else 0
+        NBig(b) -> b.sign()
+        NRat(r) -> r.sign()
+        NFlo(x) -> if x < 0.0 then -1 elif x > 0.0 then 1 else 0
+
+    num_negate(*self, n: Num) -> Value = self.arith(OP_SUB, NFix(0), n).unwrap_or(Fix(0))
+
+    // The exact form of `n`, or `None` for an infinity or a NaN.
+    to_exact(*self, n: Num) -> Option[Value] = n match
+        NFlo(x) -> rat.from_real(x).map(r -> self.num_value(NRat(r)))
+        else Some(self.num_value(n))
+
+    // `floor`, `ceiling`, `truncate` or `round` (to even) of `n`, by `mode` 0..3.
+    num_round(*self, n: Num, mode: int) -> Value = n match
+        NFix(_) | NBig(_) -> self.num_value(n)
+        NFlo(x) -> Flo(if mode == 0 then x.floor() elif mode == 1 then x.ceil() elif mode == 2 then x.trunc() else x.round_even())
+        NRat(r) ->
+            if mode == 0
+                self.num_value(NBig(rat.floor(r)))
+            elif mode == 1
+                self.num_value(NBig(rat.ceil(r)))
+            elif mode == 2
+                self.num_value(NBig(rat.trunc(r)))
+            else
+                // Half way rounds to even: floor(r + 1/2), stepped back where that lands on an odd
+                // number exactly half way.
+                val half = rat.ratio(1, 2)
+                val f = rat.floor(rat.add(r, half))
+                val exact_half = rat.cmp(rat.sub(rat.add(r, half), rat.from_big(f)), rat.zero()) == 0
+
+                if exact_half && bi.is_odd(f) then self.num_value(NBig(bi.sub(f, bi.one()))) else self.num_value(NBig(f))
+
+    // The integer division family over exact or integral operands: `mode` 0 truncates (`quotient`,
+    // `remainder`), 1 floors (`modulo`, `floor/`). Answers the quotient and the remainder, or an error
+    // text.
+    int_div(*self, a: Num, b: Num, mode: int) -> Result[(Value, Value), string]
+        if !self.num_is_integer(a) || !self.num_is_integer(b) then return Err("integer expected")
+
+        if level(a) == 3 || level(b) == 3
+            val x = flo_of(a)
+            val y = flo_of(b)
+
+            if y == 0.0 then return Err("division by zero")
+
+            val q = if mode == 0 then (x / y).trunc() else (x / y).floor()
+
+            return Ok((Flo(q), Flo(x - q * y)))
+
+        a match
+            NFix(x) ->
+                b match
+                    NFix(y) ->
+                        if y == 0 then return Err("division by zero")
+
+                        if !(x == long::Min && y == -1)
+                            var q = x / y
+                            var r = x % y
+
+                            if mode == 1 && r != 0 && ((r < 0) != (y < 0))
+                                q -= 1
+                                r += y
+
+                            return Ok((Fix(q), Fix(r)))
+                    else ()
+            else ()
+
+        val x = big_of(a)
+        val y = big_of(b)
+
+        if y.is_zero() then return Err("division by zero")
+
+        val qr = if mode == 0 then bi.div_rem(x, y) else bi.div_rem_floor(x, y)
+
+        Ok((self.num_value(NBig(qr.0)), self.num_value(NBig(qr.1))))
+    end int_div
+
+    // `a` to the power `b`.
+    num_expt(*self, a: Num, b: Num) -> Value
+        b match
+            NFix(k) ->
+                if level(a) < 3 && k >= 0 then return self.exact_pow(a, k)
+
+                if level(a) < 3 && k < 0
+                    if self.num_sign(a) == 0 then return Flo(f64.infinity())
+
+                    val p = self.exact_pow(a, -k)
+
+                    return self.arith(OP_DIV, NFix(1), self.num(p).unwrap_or(NFix(1))).unwrap_or(Fix(0))
+            else ()
+
+        Flo(flo_of(a).pow(flo_of(b)))
+
+    private exact_pow(*self, a: Num, k: long) -> Value = a match
+        NRat(r) ->
+            val n = bi.pow(r.numerator(), usize(k))
+            val d = bi.pow(r.denominator(), usize(k))
+
+            self.num_value(NRat(rat.of(n, d)))
+        else self.num_value(NBig(bi.pow(big_of(a), usize(k))))
+
+    // The square root of `n`, exact where `n` is an exact square.
+    num_sqrt(*self, n: Num) -> Value
+        if self.num_sign(n) >= 0
+            n match
+                NFix(_) | NBig(_) ->
+                    val b = big_of(n)
+                    val s = bi.isqrt(b)
+
+                    if bi.mul(s, s) == b then return self.num_value(NBig(s))
+                NRat(r) ->
+                    val sn = bi.isqrt(r.numerator())
+                    val sd = bi.isqrt(r.denominator())
+
+                    if bi.mul(sn, sn) == r.numerator() && bi.mul(sd, sd) == r.denominator() then return self.num_value(NRat(rat.of(sn, sd)))
+                _ -> ()
+
+        Flo(flo_of(n).sqrt())
+
+    // `exact-integer-sqrt`: the root and the remainder, for an exact non-negative integer.
+    exact_isqrt(*self, n: Num) -> Option[(Value, Value)]
+        if level(n) > 1 || self.num_sign(n) < 0 then return None
+
+        val b = big_of(n)
+        val s = bi.isqrt(b)
+
+        Some((self.num_value(NBig(s)), self.num_value(NBig(bi.sub(b, bi.mul(s, s))))))
+
+    num_gcd(*self, a: Num, b: Num) -> Value
+        if level(a) == 3 || level(b) == 3
+            var x = flo_of(a).abs()
+            var y = flo_of(b).abs()
+
+            while y != 0.0
+                val t = x.fmod(y)
+
+                x = y
+                y = t
+
+            return Flo(x)
+
+        self.num_value(NBig(bi.gcd(big_of(a), big_of(b))))
+
+    num_numerator(*self, n: Num) -> Value = n match
+        NRat(r) -> self.num_value(NBig(r.numerator()))
+        NFlo(x) -> rat.from_real(x).map(r -> Flo(bi.to_real(r.numerator()))).unwrap_or(Flo(x))
+        else self.num_value(n)
+
+    num_denominator(*self, n: Num) -> Value = n match
+        NRat(r) -> self.num_value(NBig(r.denominator()))
+        NFlo(x) -> rat.from_real(x).map(r -> Flo(bi.to_real(r.denominator()))).unwrap_or(Flo(1.0))
+        else Fix(1)
+
+    // ----- text -----
+
+    // `n` written in `radix`.
+    num_text(self, n: Num, radix: int) -> string = n match
+        NFix(k) -> if radix == 10 then s"$k" else bi.to_string_radix(bi.from_int(k), radix)
+        NBig(b) -> bi.to_string_radix(b, radix)
+        NRat(r) -> s"${bi.to_string_radix(r.numerator(), radix)}/${bi.to_string_radix(r.denominator(), radix)}"
+        NFlo(x) -> flo_text(x)
+
+    // The number `text` writes in `radix` (prefixes `#x` `#b` `#o` `#d` `#e` `#i` change both), or
+    // `None` if it is not one.
+    parse_number(*self, text: string, radix: int) -> Option[Value]
+        var r = radix
+        var exactness = 0
+        var t = text
+
+        while t.bytes.len >= 2 && t.bytes[0] == u8('#')
+            val c = lower_cp(u32(t.bytes[1]))
+
+            if c == u32('x')
+                r = 16
+            elif c == u32('b')
+                r = 2
+            elif c == u32('o')
+                r = 8
+            elif c == u32('d')
+                r = 10
+            elif c == u32('e')
+                exactness = 1
+            elif c == u32('i')
+                exactness = 2
+            else
+                return None
+
+            t = t[2..<t.bytes.len]
+
+        val v = self.parse_real_text(t, r)?
+
+        if exactness == 1 then return self.exact_text(t, r).or_else(() -> self.to_exact(self.num(v)?))
+        if exactness == 2 then return Some(Flo(flo_of(self.num(v)?)))
+
+        Some(v)
+    end parse_number
+
+    private parse_real_text(*self, t: string, r: int) -> Option[Value]
+        val b = t.bytes
+
+        if b.len == 0 then return None
+
+        val low = t.to_lower()
+
+        if low == "+inf.0" then return Some(Flo(f64.infinity()))
+        if low == "-inf.0" then return Some(Flo(-f64.infinity()))
+        if low == "+nan.0" || low == "-nan.0" then return Some(Flo(f64.nan()))
+
+        // A ratio.
+        t.index_of("/") match
+            Some(k) ->
+                val n = parse_int_text(t[0..<k], r)?
+                val d = parse_int_text(t[k + 1..<b.len], r)?
+
+                if d.is_zero() || t[k + 1..<b.len].starts_with("-") || t[k + 1..<b.len].starts_with("+") then return None
+
+                return Some(self.num_value(NRat(rat.of(n, d))))
+            None -> ()
+
+        parse_int_text(t, r) match
+            Some(n) -> return Some(self.num_value(NBig(n)))
+            None -> ()
+
+        if r != 10 || !is_decimal(b) then return None
+
+        parse_real(t) match
+            Ok(x) -> Some(Flo(x))
+            Err(_) -> None
+
+    // A decimal read exactly (`#e1.25` is 5/4), not through a float.
+    private exact_text(*self, t: string, r: int) -> Option[Value]
+        if r != 10 || !is_decimal(t.bytes) then return None
+
+        val b = t.bytes
+        var neg = false
+        var i: usize = 0
+
+        if b[0] == u8('-') || b[0] == u8('+')
+            neg = b[0] == u8('-')
+            i = 1
+
+        var digits: Buf[u8] = buf()
+        var scale: long = 0
+        var seen_dot = false
+
+        while i < b.len && b[i] != u8('e') && b[i] != u8('E')
+            if b[i] == u8('.')
+                seen_dot = true
+            else
+                digits.push(b[i])
+
+                if seen_dot then scale -= 1
+
+            i += 1
+
+        if i < b.len
+            val e = parse_int_text(t[i + 1..<b.len], 10)?
+
+            scale += e.to_long()?
+
+        val m = bi.parse(string_of_bytes(digits))?
+        val ten = bi.from_int(10)
+        val n = if neg then bi.negate(m) else m
+        val q = if scale >= 0 then rat.from_big(bi.mul(n, bi.pow(ten, usize(scale)))) else rat.of(n, bi.pow(ten, usize(-scale)))
+
+        Some(self.num_value(NRat(q)))
+    end exact_text
+end Interp
+
+// An optionally signed integer in `radix`, every character a digit of it.
+private parse_int_text(t: string, radix: int) -> Option[BigInt]
+    val b = t.bytes
+
+    if b.len == 0 then return None
+
+    var start: usize = 0
+
+    if b[0] == u8('+') || b[0] == u8('-') then start = 1
+    if start == b.len then return None
+
+    for i in start..<b.len
+        val d = digit_value(b[i])
+
+        if d < 0 || d >= radix then return None
+
+    val body = if b[0] == u8('+') then t[1..<b.len] else t
+
+    bi.parse_radix(body, radix)
+
+private digit_value(c: u8) -> int =
+    if c >= u8('0') && c <= u8('9') then int(c - u8('0')) elif c >= u8('a') && c <= u8('z') then int(c - u8('a')) + 10 elif c >= u8('A') && c <= u8('Z') then int(c - u8('A')) + 10 else -1
+
+// Whether `b` is a decimal real as R7RS writes one: a sign, digits with at most one point (at least
+// one digit), and an optional exponent.
+private is_decimal(b: []const u8) -> bool
+    var i: usize = 0
+
+    if i < b.len && (b[i] == u8('+') || b[i] == u8('-')) then i += 1
+
+    var digits = 0
+    var dot = false
+
+    while i < b.len && (b[i] >= u8('0') && b[i] <= u8('9') || b[i] == u8('.'))
+        if b[i] == u8('.')
+            if dot then return false
+            dot = true
+        else
+            digits += 1
+
+        i += 1
+
+    if digits == 0 then return false
+    if i == b.len then return true
+    if b[i] != u8('e') && b[i] != u8('E') then return false
+
+    i += 1
+
+    if i < b.len && (b[i] == u8('+') || b[i] == u8('-')) then i += 1
+    if i == b.len then return false
+
+    while i < b.len
+        if b[i] < u8('0') || b[i] > u8('9') then return false
+        i += 1
+
+    true
+end is_decimal
+
+// A real as Scheme writes it: always with a point or an exponent, the infinities and NaN by name.
+flo_text(x: f64) -> string
+    if x.is_nan() then return "+nan.0"
+    if x == f64.infinity() then return "+inf.0"
+    if x == -f64.infinity() then return "-inf.0"
+
+    val t = s"$x"
+
+    for c in t.bytes
+        if c == u8('.') || c == u8('e') || c == u8('E') then return t
+
+    s"$t.0"

@@ -1,0 +1,290 @@
+module sh.sysl.scheme
+
+// The interpreter's state: the heap, the symbol table, the global variables and macros, the machine's
+// registers and stacks, and the console. Everything a primitive, the compiler or the collector needs
+// is reached through one `Interp`.
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.from_utf8_lossy
+
+// A symbol: its name, and, for an alias a macro expansion introduced, the symbol it renames and the
+// scope of the macro's definition, where an alias no binding of the expansion captured is looked up
+// (`syntax.sysl`). A plain symbol is its own base.
+struct SymInfo
+    name: string
+    base: u32
+    env: weak Scope
+    alias: bool
+
+struct Interp
+    heap: Heap
+    syms: Buf[SymInfo]
+    sym_ids: Map[string, u32]
+
+    // The global variables: a cell per name, `Undef` while unbound.
+    cells: Buf[Value]
+    cell_names: Buf[u32]
+    cell_of: Map[u32, u32]
+
+    // The primitives, by id and by name.
+    prims: Buf[PrimDef]
+    prim_ids: Map[string, u32]
+
+    // The global macros and the special forms, by symbol.
+    macros: Map[u32, &Macro]
+    specials: Map[u32, u32]
+
+    // Heap values the compiled code holds as constants, and the patterns and templates of global
+    // macros: roots of every collection.
+    consts: Buf[Value]
+
+    // The machine (`machine.sysl`).
+    frames: Buf[Frame]
+    vals: Buf[Value]
+    node: &Node
+    env: u32
+    // The value register: what a node evaluated to, arriving at the top frame.
+    acc: Value
+    returning: bool
+    winders: Value
+    handlers: Value
+
+    // The console: what has been written to it and not yet taken, and the parameter objects of the
+    // current ports.
+    console: Value
+    cur_out: Value
+    cur_in: Value
+    cur_err: Value
+    // Whether console output goes straight to the process's stdout as it is written.
+    live: bool
+    // The console's input port, and whether stdin has been read into it.
+    console_in: Value
+    stdin_read: bool
+    // What `command-line` answers.
+    argv: Buf[string]
+
+    // Set by `exit`.
+    exit_code: Option[int]
+    gensyms: u32
+    // How deep the compiler is, so that runaway macro expansion is refused rather than overflowing.
+    depth: u32
+end Interp
+
+impl Interp
+    // The symbol named `name`.
+    intern(*self, name: string) -> Value
+        self.sym_ids.get(name) match
+            Some(id) -> Sym(id)
+            None ->
+                val id = u32(self.syms.len())
+
+                self.syms.push(SymInfo(name, id, None, false))
+                self.sym_ids.put(name, id)
+                Sym(id)
+
+    sym(*self, name: string) -> u32 = self.intern(name) match
+        Sym(id) -> id
+        else 0
+
+    sym_name(self, id: u32) -> string = self.syms[usize(id)].name
+
+    // A fresh alias of `id`, closed over `env` (`None` for the global scope).
+    alias_of(*self, id: u32, env: Option[&Scope]) -> u32
+        val a = u32(self.syms.len())
+        val name = self.syms[usize(id)].name
+
+        env match
+            Some(s) -> self.syms.push(SymInfo(name, id, s, true))
+            None -> self.syms.push(SymInfo(name, id, None, true))
+        a
+
+    // The symbol an alias renames, through every level of renaming.
+    strip_sym(self, id: u32) -> u32
+        var s = id
+
+        while self.syms[usize(s)].alias do s = self.syms[usize(s)].base
+        s
+
+    // ----- pairs and lists -----
+
+    cons(*self, a: Value, d: Value) -> Value = self.heap.cons(a, d)
+
+    car(self, v: Value) -> Value = v match
+        Pair(h) -> self.heap.cars[usize(h)]
+        else Unspec
+
+    cdr(self, v: Value) -> Value = v match
+        Pair(h) -> self.heap.cdrs[usize(h)]
+        else Unspec
+
+    set_car(*self, v: Value, x: Value)
+        v match
+            Pair(h) -> self.heap.cars[usize(h)] = x
+            else ()
+
+    set_cdr(*self, v: Value, x: Value)
+        v match
+            Pair(h) -> self.heap.cdrs[usize(h)] = x
+            else ()
+
+    // The elements of a proper list, or `None` for anything else (a circular list included).
+    list_items(self, v: Value) -> Option[Buf[Value]]
+        var out: Buf[Value] = buf()
+        var p = v
+        var slow = v
+        var n = 0
+
+        loop
+            p match
+                Nil -> return Some(out)
+                Pair(h) ->
+                    out.push(self.heap.cars[usize(h)])
+                    p = self.heap.cdrs[usize(h)]
+                    n += 1
+
+                    if n % 2 == 0
+                        slow = self.cdr(slow)
+
+                        if slow == p then return None
+                _ -> return None
+
+    list_of(*self, items: []const Value) -> Value
+        var out = Nil
+
+        for i in 0..<items.len do out = self.cons(items[items.len - 1 - i], out)
+        out
+
+    // `items` with `tail` as the last cdr.
+    list_tail_of(*self, items: []const Value, tail: Value) -> Value
+        var out = tail
+
+        for i in 0..<items.len do out = self.cons(items[items.len - 1 - i], out)
+        out
+
+    // ----- strings -----
+
+    make_str(*self, s: string) -> Value = self.heap.alloc(Str(code_points(s.bytes)))
+
+    make_str_cs(*self, cs: Buf[u32]) -> Value = self.heap.alloc(Str(cs))
+
+    // The code points of a string object.
+    str_cs(self, v: Value) -> Option[Buf[u32]] = v match
+        Ref(h) -> self.heap.obj(h) match
+            Str(cs) -> Some(cs)
+            else None
+        else None
+
+    str_text(self, v: Value) -> Option[string] = self.str_cs(v).map(cs -> utf8_of(cs.view()))
+
+    // ----- errors -----
+
+    // An error object with `msg` and the irritants `irr`.
+    error_obj(*self, msg: string, irr: []const Value) -> Value
+        val m = self.make_str(msg)
+        val l = self.list_of(irr)
+
+        self.heap.alloc(Error(EK_ERROR, m, l))
+
+    error_kind(*self, kind: u8, msg: string, irr: []const Value) -> Value
+        val m = self.make_str(msg)
+        val l = self.list_of(irr)
+
+        self.heap.alloc(Error(kind, m, l))
+
+    // ----- globals -----
+
+    cell(*self, id: u32) -> u32
+        self.cell_of.get(id) match
+            Some(c) -> c
+            None ->
+                val c = u32(self.cells.len())
+
+                self.cells.push(Undef)
+                self.cell_names.push(id)
+                self.cell_of.put(id, c)
+                c
+
+    define_global(*self, name: string, v: Value)
+        val c = self.cell(self.sym(name))
+
+        self.cells[usize(c)] = v
+
+    global(*self, name: string) -> Value
+        val c = self.cell(self.sym(name))
+
+        self.cells[usize(c)]
+
+    // Keeps `v` alive for as long as the interpreter, if it is a heap value.
+    root(*self, v: Value)
+        v match
+            Pair(_) | Ref(_) -> self.consts.push(v)
+            else ()
+end Interp
+
+// The code points of UTF-8 bytes; a malformed sequence reads as U+FFFD.
+code_points(b: []const u8) -> Buf[u32]
+    var out: Buf[u32] = buf()
+    var i: usize = 0
+
+    while i < b.len
+        val c = b[i]
+
+        if c < 0x80
+            out.push(u32(c))
+            i += 1
+            continue
+
+        val n: usize = if c >= 0xF0 then 3 elif c >= 0xE0 then 2 elif c >= 0xC0 then 1 else 0
+
+        if n == 0 || i + n >= b.len
+            out.push(0xFFFD)
+            i += 1
+            continue
+
+        var cp = u32(c) & (if n == 1 then 0x1F elif n == 2 then 0x0F else 0x07)
+        var ok = true
+
+        for k in 1..n
+            if i + k >= b.len || b[i + k] & 0xC0 != 0x80
+                ok = false
+                break
+
+            cp = (cp << 6) | u32(b[i + k] & 0x3F)
+
+        if ok
+            out.push(cp)
+            i += n + 1
+        else
+            out.push(0xFFFD)
+            i += 1
+
+    out
+end code_points
+
+// `cp` appended to `out` as UTF-8.
+push_utf8(out: Buf[u8], cp: u32)
+    if cp < 0x80
+        out.push(u8(cp))
+    elif cp < 0x800
+        out.push(u8(0xC0 | (cp >> 6)))
+        out.push(u8(0x80 | (cp & 0x3F)))
+    elif cp < 0x10000
+        out.push(u8(0xE0 | (cp >> 12)))
+        out.push(u8(0x80 | ((cp >> 6) & 0x3F)))
+        out.push(u8(0x80 | (cp & 0x3F)))
+    else
+        out.push(u8(0xF0 | (cp >> 18)))
+        out.push(u8(0x80 | ((cp >> 12) & 0x3F)))
+        out.push(u8(0x80 | ((cp >> 6) & 0x3F)))
+        out.push(u8(0x80 | (cp & 0x3F)))
+
+// The text of code points.
+utf8_of(cs: []const u32) -> string
+    var b: Buf[u8] = buf()
+
+    for c in cs do push_utf8(b, c)
+    string_of_bytes(b)
+
+// A string holding the bytes of `b`, copied.
+string_of_bytes(b: Buf[u8]) -> string = from_utf8_lossy(b.view())

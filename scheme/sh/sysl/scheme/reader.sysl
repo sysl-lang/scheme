@@ -1,0 +1,454 @@
+module sh.sysl.scheme
+
+// The reader (R7RS § 2 and § 7.1.2): datums from code points — lists, dotted pairs and both kinds of
+// bracket, the four quotation abbreviations, strings with their escapes, characters by name and by
+// hex, vectors and bytevectors, numbers (`num.sysl`), symbols plain and `|quoted|`, the comments
+// `;`, `#| |#` (nested) and `#;`, the `#!fold-case` directives, and datum labels `#n=` / `#n#`.
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+struct Reader
+    cs: Buf[u32]
+    pos: usize
+    fold: bool
+    labels: Map[long, Value]
+
+reader_of(cs: Buf[u32]) -> Reader = Reader(cs, 0, false, map())
+
+private is_delim(c: u32) -> bool =
+    c == u32(' ') || c == u32('\t') || c == u32('\n') || c == u32('\r') || c == 12 || c == u32('(') ||
+        c == u32(')') || c == u32('[') || c == u32(']') || c == u32('"') || c == u32(';') || c == u32('|')
+
+private is_ws(c: u32) -> bool = c == u32(' ') || c == u32('\t') || c == u32('\n') || c == u32('\r') || c == 12
+
+// The lower case of an ASCII letter; anything else as it is.
+lower_cp(c: u32) -> u32 = if c >= u32('A') && c <= u32('Z') then c + 32 else c
+
+upper_cp(c: u32) -> u32 = if c >= u32('a') && c <= u32('z') then c - 32 else c
+
+// The names `#\name` may use.
+private val CHAR_NAMES: [10]string = ["alarm", "backspace", "delete", "escape", "newline", "null", "return", "space", "tab", "altmode"]
+private val CHAR_CODES: [10]u32 = [7, 8, 127, 27, 10, 0, 13, 32, 9, 27]
+
+// The name `write` gives a character, if it has one.
+char_name(c: u32) -> Option[string]
+    for i in 0..<9
+        if CHAR_CODES[i] == c then return Some(CHAR_NAMES[i])
+
+    None
+
+impl Reader
+    peek(self) -> Option[u32] = if self.pos < self.cs.len() then Some(self.cs[self.pos]) else None
+
+    peek_at(self, k: usize) -> Option[u32] = if self.pos + k < self.cs.len() then Some(self.cs[self.pos + k]) else None
+
+    at_end(self) -> bool = self.pos >= self.cs.len()
+
+    // Skips whitespace and comments other than `#;`.
+    skip_atmosphere(*self) -> Result[unit, string]
+        loop
+            val c = self.peek() match
+                Some(c) -> c
+                None -> return Ok(())
+
+            if is_ws(c)
+                self.pos += 1
+            elif c == u32(';')
+                while self.peek().is_some() && self.peek() != Some(u32('\n')) do self.pos += 1
+            elif c == u32('#') && self.peek_at(1) == Some(u32('|'))
+                self.pos += 2
+
+                var level = 1
+
+                while level > 0
+                    if self.at_end() then return Err("a #| comment is not closed")
+
+                    if self.peek() == Some(u32('|')) && self.peek_at(1) == Some(u32('#'))
+                        level -= 1
+                        self.pos += 2
+                    elif self.peek() == Some(u32('#')) && self.peek_at(1) == Some(u32('|'))
+                        level += 1
+                        self.pos += 2
+                    else
+                        self.pos += 1
+            else
+                return Ok(())
+
+    // Whether the next character is there and not a delimiter.
+    at_constituent(self) -> bool = self.pos < self.cs.len() && !is_delim(self.cs[self.pos])
+
+    // Whether the next character is a decimal digit.
+    at_digit(self) -> bool = self.pos < self.cs.len() && self.cs[self.pos] >= u32('0') && self.cs[self.pos] <= u32('9')
+
+    // The characters up to the next delimiter.
+    token(*self) -> Buf[u32]
+        var out: Buf[u32] = buf()
+
+        while self.at_constituent()
+            out.push(self.cs[self.pos])
+            self.pos += 1
+
+        out
+end Reader
+
+private enum Tok
+    TDatum(v: Value)
+    TClose
+    TDot
+    TEnd
+
+impl Interp
+    // The next datum of `r`, or `None` at the end of its text.
+    read_datum(*self, r: *Reader) -> Result[Option[Value], string]
+        self.read_tok(r)? match
+            TDatum(v) -> Ok(Some(v))
+            TClose -> Err("unexpected ')'")
+            TDot -> Err("unexpected '.'")
+            TEnd -> Ok(None)
+
+    // The next datum, where the end of the text is an error.
+    private read_needed(*self, r: *Reader) -> Result[Value, string]
+        self.read_tok(r)? match
+            TDatum(v) -> Ok(v)
+            TClose -> Err("unexpected ')'")
+            TDot -> Err("unexpected '.'")
+            TEnd -> Err("unexpected end of input")
+
+    private read_tok(*self, r: *Reader) -> Result[Tok, string]
+        loop
+            r.skip_atmosphere()?
+
+            val c = r.peek() match
+                Some(c) -> c
+                None -> return Ok(TEnd)
+
+            if c == u32('#') && r.peek_at(1) == Some(u32(';'))
+                r.pos += 2
+                self.read_needed(r)?
+                continue
+
+            if c == u32('#') && r.peek_at(1) == Some(u32('!'))
+                r.pos += 2
+
+                val name = utf8_of(r.token().view())
+
+                if name == "fold-case"
+                    r.fold = true
+                elif name == "no-fold-case"
+                    r.fold = false
+                elif name == "eof"
+                    return Ok(TDatum(Eof))
+
+                continue
+
+            return self.read_after(r, c)
+    end read_tok
+
+    private read_after(*self, r: *Reader, c: u32) -> Result[Tok, string]
+        if c == u32('(') || c == u32('[')
+            r.pos += 1
+            return Ok(TDatum(self.read_list(r, if c == u32('(') then u32(')') else u32(']'))?))
+
+        if c == u32(')') || c == u32(']')
+            r.pos += 1
+            return Ok(TClose)
+
+        if c == u32('\'') then return self.read_abbrev(r, 1, "quote")
+        if c == u32('`') then return self.read_abbrev(r, 1, "quasiquote")
+
+        if c == u32(',')
+            if r.peek_at(1) == Some(u32('@')) then return self.read_abbrev(r, 2, "unquote-splicing")
+            return self.read_abbrev(r, 1, "unquote")
+
+        if c == u32('"')
+            r.pos += 1
+            return Ok(TDatum(self.make_str_cs(read_string_body(r, u32('"'))?)))
+
+        if c == u32('|')
+            r.pos += 1
+
+            val cs = read_string_body(r, u32('|'))?
+
+            return Ok(TDatum(self.intern(utf8_of(cs.view()))))
+
+        if c == u32('#') then return self.read_hash(r)
+
+        val start = r.pos
+        val t = r.token()
+
+        if t.len() == 1 && t[0] == u32('.') then return Ok(TDot)
+
+        if t.is_empty()
+            r.pos += 1
+            return Err(s"unexpected character '${utf8_of([c])}'")
+
+        val text = utf8_of(t.view())
+
+        self.parse_number(text, 10) match
+            Some(n) -> return Ok(TDatum(n))
+            None -> ()
+
+        r.pos = start + t.len()
+
+        if r.fold
+            var l: Buf[u32] = buf()
+
+            for ch in t do l.push(lower_cp(ch))
+            return Ok(TDatum(self.intern(utf8_of(l.view()))))
+
+        Ok(TDatum(self.intern(text)))
+    end read_after
+
+    private read_abbrev(*self, r: *Reader, skip: usize, name: string) -> Result[Tok, string]
+        r.pos += skip
+
+        val d = self.read_needed(r)?
+        val q = self.intern(name)
+        val tail = self.cons(d, Nil)
+
+        Ok(TDatum(self.cons(q, tail)))
+
+    private read_list(*self, r: *Reader, close: u32) -> Result[Value, string]
+        var items: Buf[Value] = buf()
+
+        loop
+            self.read_tok(r)? match
+                TDatum(v) -> items.push(v)
+                TClose -> return Ok(self.list_of(items.view()))
+                TEnd -> return Err("a list is not closed")
+                TDot ->
+                    if items.is_empty() then return Err("unexpected '.'")
+
+                    val tail = self.read_needed(r)?
+
+                    self.read_tok(r)? match
+                        TClose -> return Ok(self.list_tail_of(items.view(), tail))
+                        else return Err("more than one datum after '.'")
+
+    private read_hash(*self, r: *Reader) -> Result[Tok, string]
+        val next = r.peek_at(1) match
+            Some(n) -> n
+            None -> return Err("'#' at the end of input")
+
+        if next == u32('(')
+            r.pos += 2
+
+            val l = self.read_list(r, u32(')'))?
+            val items = self.list_items(l) match
+                Some(b) -> b
+                None -> return Err("a vector may not be dotted")
+
+            return Ok(TDatum(self.heap.alloc(Vec(items))))
+
+        if next == u32('\\')
+            r.pos += 2
+
+            val first = r.peek() match
+                Some(f) -> f
+                None -> return Err("'#\\' at the end of input")
+
+            r.pos += 1
+
+            var t: Buf[u32] = buf()
+
+            t.push(first)
+
+            while r.at_constituent()
+                t.push(r.cs[r.pos])
+                r.pos += 1
+
+            if t.len() == 1 then return Ok(TDatum(Chr(first)))
+
+            val name = utf8_of(t.view())
+            val key = if r.fold then name.to_lower() else name
+
+            for i in 0..<10
+                if CHAR_NAMES[i] == key then return Ok(TDatum(Chr(CHAR_CODES[i])))
+
+            if first == u32('x') || first == u32('X')
+                parse_hex(t.view()[1..]) match
+                    Some(n) -> return Ok(TDatum(Chr(n)))
+                    None -> ()
+
+            return Err(s"unknown character name '#\\${name}'")
+
+        if next == u32('u') && r.peek_at(2) == Some(u32('8')) && r.peek_at(3) == Some(u32('('))
+            r.pos += 4
+
+            val l = self.read_list(r, u32(')'))?
+            val items = self.list_items(l) match
+                Some(b) -> b
+                None -> return Err("a bytevector may not be dotted")
+            var b: Buf[u8] = buf()
+
+            for it in items
+                it match
+                    Fix(n) if n >= 0 && n < 256 -> b.push(u8(n))
+                    else return Err("a bytevector holds bytes 0..255")
+
+            return Ok(TDatum(self.heap.alloc(Bytes(b))))
+
+        if next >= u32('0') && next <= u32('9')
+            r.pos += 1
+
+            var n: long = 0
+
+            while r.at_digit()
+                n = n * 10 + long(r.cs[r.pos] - u32('0'))
+                r.pos += 1
+
+            if r.peek() == Some(u32('#'))
+                r.pos += 1
+                return self.labels_get(r, n)
+
+            if r.peek() == Some(u32('='))
+                r.pos += 1
+
+                // A placeholder the datum's own references take, patched once it is read.
+                val ph = self.cons(Undef, Undef)
+
+                r.labels.put(n, ph)
+
+                val d = self.read_needed(r)?
+
+                r.labels.put(n, d)
+
+                return Ok(TDatum(self.patch_label(d, ph, d)))
+
+            return Err("a datum label is '#n=' or '#n#'")
+
+        r.pos += 1
+
+        val t = r.token()
+        val text = utf8_of(t.view())
+        val low = text.to_lower()
+
+        if low == "t" || low == "true" then return Ok(TDatum(Bool(true)))
+        if low == "f" || low == "false" then return Ok(TDatum(Bool(false)))
+
+        self.parse_number(s"#$text", 10) match
+            Some(n) -> Ok(TDatum(n))
+            None -> Err(s"bad syntax '#$text'")
+    end read_hash
+
+    private labels_get(*self, r: *Reader, n: long) -> Result[Tok, string]
+        r.labels.get(n) match
+            Some(v) -> Ok(TDatum(v))
+            None -> Err(s"datum label #$n# is not defined")
+
+    // `d` with every reference to the placeholder `ph` replaced by `whole`.
+    private patch_label(*self, d: Value, ph: Value, whole: Value) -> Value
+        if d == ph then return whole
+
+        var todo: Buf[Value] = buf()
+
+        todo.push(d)
+
+        var seen: Map[u64, bool] = map()
+
+        loop
+            val x = todo.pop() match
+                Some(x) -> x
+                None -> break
+
+            x match
+                Pair(h) ->
+                    if seen.get(u64(h)).is_none()
+                        seen.put(u64(h), true)
+
+                        if self.heap.cars[usize(h)] == ph then self.heap.cars[usize(h)] = whole else todo.push(self.heap.cars[usize(h)])
+                        if self.heap.cdrs[usize(h)] == ph then self.heap.cdrs[usize(h)] = whole else todo.push(self.heap.cdrs[usize(h)])
+                Ref(h) ->
+                    self.heap.obj(h) match
+                        Vec(items) ->
+                            if seen.get(u64(h) | (u64(1) << 40)).is_none()
+                                seen.put(u64(h) | (u64(1) << 40), true)
+
+                                for i in 0..<items.len()
+                                    if items[i] == ph then items[i] = whole else todo.push(items[i])
+                        else ()
+                else ()
+
+        whole
+    end patch_label
+end Interp
+
+// A string or `|symbol|` body up to the closing `close`, with the escapes of R7RS § 6.7.
+read_string_body(r: *Reader, close: u32) -> Result[Buf[u32], string]
+    var out: Buf[u32] = buf()
+
+    loop
+        val c = r.peek() match
+            Some(c) -> c
+            None -> return Err("a string is not closed")
+
+        r.pos += 1
+
+        if c == close then return Ok(out)
+
+        if c != u32('\\')
+            out.push(c)
+            continue
+
+        val e = r.peek() match
+            Some(e) -> e
+            None -> return Err("a string is not closed")
+
+        r.pos += 1
+
+        if e == u32('n')
+            out.push(10)
+        elif e == u32('t')
+            out.push(9)
+        elif e == u32('r')
+            out.push(13)
+        elif e == u32('a')
+            out.push(7)
+        elif e == u32('b')
+            out.push(8)
+        elif e == u32('0')
+            out.push(0)
+        elif e == u32('x') || e == u32('X')
+            var hex: Buf[u32] = buf()
+
+            while r.peek().is_some() && r.peek() != Some(u32(';'))
+                hex.push(r.cs[r.pos])
+                r.pos += 1
+
+            r.pos += 1
+
+            parse_hex(hex.view()) match
+                Some(n) -> out.push(n)
+                None -> return Err("a \\x escape is not hex digits ended by ';'")
+        elif is_ws(e)
+            // A line continuation: blanks, one newline, blanks.
+            r.pos -= 1
+
+            while r.peek() == Some(u32(' ')) || r.peek() == Some(u32('\t')) do r.pos += 1
+            if r.peek() == Some(u32('\r')) then r.pos += 1
+            if r.peek() == Some(u32('\n')) then r.pos += 1
+            while r.peek() == Some(u32(' ')) || r.peek() == Some(u32('\t')) do r.pos += 1
+        else
+            out.push(e)
+end read_string_body
+
+// The value of hex digits, if they are all hex digits and there is at least one.
+parse_hex(t: []const u32) -> Option[u32]
+    if t.len == 0 || t.len > 8 then return None
+
+    var n: u32 = 0
+
+    for c in t
+        val d = if c >= u32('0') && c <= u32('9')
+            c - u32('0')
+        elif c >= u32('a') && c <= u32('f')
+            c - u32('a') + 10
+        elif c >= u32('A') && c <= u32('F')
+            c - u32('A') + 10
+        else
+            return None
+
+        n = n * 16 + d
+
+    Some(n)

@@ -1,0 +1,171 @@
+module sh.sysl.scheme
+
+// The collector: mark and sweep over the two spaces.
+//
+// **Why a tracing collector and not sysl's counts.** Scheme makes cycles as a matter of course: a
+// procedure defined in a body is a closure whose environment holds the closure; a `letrec` of
+// procedures that call each other is a ring of closures through one environment; `set-cdr!` closes a
+// list on itself. None of these has an edge that is structurally the "back" one, so `weak` (which
+// needs the program to say which edge does not own) cannot break them, and counted handles would
+// leak every one. So a Scheme value is a handle into the interpreter's own heap, and reachability
+// from the machine's roots decides what lives.
+//
+// Marking uses an explicit stack, so a list a million long or a deep tree marks in constant sysl
+// stack. Sweeping a dead object overwrites its slot with `Free`, which drops what it held — a string's
+// buffer, a vector's elements, a continuation's copied stacks — through sysl's counts, so the sysl
+// heap shrinks with the Scheme one. The free lists are rebuilt from scratch, lowest slot first.
+
+import sysl.buf.{Buf, buf, buf_filled}
+
+// The two spaces' marks, and the values still to visit.
+private struct Marker
+    pairs: Buf[bool]
+    objs: Buf[bool]
+    todo: Buf[Value]
+
+impl Interp
+    // Collects now; answers how many pairs and objects stay live.
+    collect(*self) -> (usize, usize)
+        var m = Marker(buf_filled(self.heap.cars.len(), false), buf_filled(self.heap.objs.len(), false), buf())
+
+        self.mark_roots(&m)
+        self.trace(&m)
+
+        val live = self.sweep(&m)
+
+        self.heap.since_gc = 0
+        self.heap.collections += 1
+
+        val total = live.0 + live.1
+
+        self.heap.threshold = if total * 2 > 100_000 then total * 2 else 100_000
+        live
+
+    private mark_roots(self, m: *Marker)
+        m.todo.push(self.acc)
+        m.todo.push(self.winders)
+        m.todo.push(self.handlers)
+        m.todo.push(self.console)
+        m.todo.push(self.cur_out)
+        m.todo.push(self.cur_in)
+        m.todo.push(self.cur_err)
+
+        if self.env != NONE then m.todo.push(Ref(self.env))
+
+        for v in self.vals do m.todo.push(v)
+        for v in self.cells do m.todo.push(v)
+        for v in self.consts do m.todo.push(v)
+        for f in self.frames do push_frame(m, f)
+
+    private trace(self, m: *Marker)
+        loop
+            val v = m.todo.pop() match
+                Some(v) -> v
+                None -> break
+
+            v match
+                Pair(h) ->
+                    if m.pairs[usize(h)] then continue
+
+                    m.pairs[usize(h)] = true
+                    m.todo.push(self.heap.cars[usize(h)])
+                    m.todo.push(self.heap.cdrs[usize(h)])
+                Ref(h) ->
+                    if m.objs[usize(h)] then continue
+
+                    m.objs[usize(h)] = true
+                    self.push_children(m, h)
+                else ()
+
+    private push_children(self, m: *Marker, h: u32)
+        self.heap.objs[usize(h)] match
+            Vec(items) -> for it in items do m.todo.push(it)
+            Values(items) -> for it in items do m.todo.push(it)
+            Closure(_, env) -> if env != NONE then m.todo.push(Ref(env))
+            Env(slots, parent) ->
+                for s in slots do m.todo.push(s)
+                if parent != NONE then m.todo.push(Ref(parent))
+            Cont(frames, vals, w, hs) ->
+                for f in frames do push_frame(m, f)
+                for x in vals do m.todo.push(x)
+                m.todo.push(w)
+                m.todo.push(hs)
+            Error(_, msg, irr) ->
+                m.todo.push(msg)
+                m.todo.push(irr)
+            Promise(_, v) -> m.todo.push(v)
+            Param(v, conv) ->
+                m.todo.push(v)
+                m.todo.push(conv)
+            RecType(name, _) -> m.todo.push(name)
+            Record(rtd, fields) ->
+                m.todo.push(Ref(rtd))
+                for f in fields do m.todo.push(f)
+            RecProc(_, rtd, _) -> m.todo.push(Ref(rtd))
+            CaseLam(procs) -> for p in procs do m.todo.push(p)
+            _ -> ()
+
+    private sweep(*self, m: *Marker) -> (usize, usize)
+        var live_pairs: usize = 0
+        var free = NONE
+        var i = self.heap.cars.len()
+
+        while i > 0
+            i -= 1
+
+            if m.pairs[i]
+                live_pairs += 1
+            else
+                self.heap.cars[i] = Nil
+                self.heap.cdrs[i] = Fix(long(free))
+                free = u32(i)
+
+        self.heap.pair_free = free
+
+        var live_objs: usize = 0
+
+        free = NONE
+        i = self.heap.objs.len()
+
+        while i > 0
+            i -= 1
+
+            if m.objs[i]
+                live_objs += 1
+            else
+                self.heap.objs[i] = Free(free)
+                free = u32(i)
+
+        self.heap.obj_free = free
+        self.heap.live_pairs = live_pairs
+        self.heap.live_objs = live_objs
+        (live_pairs, live_objs)
+    end sweep
+end Interp
+
+private push_frame(m: *Marker, f: Frame)
+    f match
+        FIf(_, env) -> push_env(m, env)
+        FSeq(_, _, env) -> push_env(m, env)
+        FArg(_, _, env, _) -> push_env(m, env)
+        FSetLocal(_, _, env) -> push_env(m, env)
+        FAnd(_, _, env) -> push_env(m, env)
+        FOr(_, _, env) -> push_env(m, env)
+        FHandlers(h) -> m.todo.push(h)
+        FRaised(obj) -> m.todo.push(obj)
+        FWindIn(a, b, c) ->
+            m.todo.push(a)
+            m.todo.push(b)
+            m.todo.push(c)
+        FWindOut(a) -> m.todo.push(a)
+        FReturn(v) -> m.todo.push(v)
+        FCwv(c) -> m.todo.push(c)
+        FRewind(s, k, v) ->
+            m.todo.push(s)
+            m.todo.push(k)
+            m.todo.push(v)
+        FLoad(forms) -> m.todo.push(forms)
+        FSetGlobal(_, _) -> ()
+
+private push_env(m: *Marker, env: u32)
+    if env != NONE then m.todo.push(Ref(env))

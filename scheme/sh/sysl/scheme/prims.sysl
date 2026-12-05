@@ -1,0 +1,497 @@
+module sh.sysl.scheme
+
+// The primitive procedures: the table, the argument checks every primitive shares, and the
+// equivalence predicates, pairs and lists, symbols, records, parameters, promises and errors. The
+// numbers are `prims_num.sysl`, characters, strings, vectors and bytevectors `prims_text.sysl`, ports
+// `prims_io.sysl`.
+//
+// A primitive takes the interpreter and its arguments and answers a value, or the object to raise.
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+struct PrimDef
+    name: string
+    min: int
+    // -1: any number.
+    max: int
+    f: &Fn(*Interp, []const Value) -> Result[Value, Value]
+
+impl Interp
+    // Registers the primitive `name`, taking `min` to `max` arguments (`max` -1 for any).
+    reg(*self, name: string, min: int, max: int, f: &Fn(*Interp, []const Value) -> Result[Value, Value])
+        val id = u32(self.prims.len())
+
+        self.prims.push(PrimDef(name, min, max, f))
+        self.prim_ids.put(name, id)
+        self.define_global(name, Prim(id))
+
+    prim_id(self, name: string) -> u32 = self.prim_ids.get(name).unwrap_or(0)
+
+    prim_name(self, id: u32) -> string = self.prims[usize(id)].name
+
+    // ----- argument checks -----
+
+    // The error `who` raises for an argument that is not `what`.
+    bad(*self, who: string, what: string, v: Value) -> Value = self.error_obj(s"$who: $what expected", [v])
+
+    want_pair(*self, v: Value, who: string) -> Result[u32, Value] = v match
+        Pair(h) -> Ok(h)
+        else Err(self.bad(who, "a pair", v))
+
+    want_fix(*self, v: Value, who: string) -> Result[long, Value] = v match
+        Fix(n) -> Ok(n)
+        Flo(x) -> if x.is_finite() && x.floor() == x then Ok(long(x)) else Err(self.bad(who, "an exact integer", v))
+        else Err(self.bad(who, "an exact integer", v))
+
+    // An index or a count: a non-negative fixnum.
+    want_index(*self, v: Value, who: string) -> Result[usize, Value] = v match
+        Fix(n) -> if n >= 0 then Ok(usize(n)) else Err(self.bad(who, "a non-negative index", v))
+        else Err(self.bad(who, "a non-negative index", v))
+
+    want_sym(*self, v: Value, who: string) -> Result[u32, Value] = v match
+        Sym(id) -> Ok(id)
+        else Err(self.bad(who, "a symbol", v))
+
+    want_list(*self, v: Value, who: string) -> Result[Buf[Value], Value]
+        self.list_items(v) match
+            Some(b) -> Ok(b)
+            None -> Err(self.bad(who, "a list", v))
+
+    want_proc(*self, v: Value, who: string) -> Result[Value, Value]
+        if self.is_procedure(v) then Ok(v) else Err(self.bad(who, "a procedure", v))
+
+    is_procedure(self, v: Value) -> bool = v match
+        Prim(_) -> true
+        Ref(h) -> self.heap.obj(h) match
+            Closure(_, _) | Cont(_, _, _, _) | Param(_, _) | RecProc(_, _, _) | CaseLam(_) -> true
+            else false
+        else false
+
+    // ----- equivalence -----
+
+    eqv(self, a: Value, b: Value) -> bool
+        if a == b then return true
+
+        a match
+            Flo(x) ->
+                b match
+                    Flo(y) -> x.is_nan() && y.is_nan()
+                    else false
+            Ref(_) ->
+                val x = self.num(a) match
+                    Some(n) -> n
+                    None -> return false
+                val y = self.num(b) match
+                    Some(n) -> n
+                    None -> return false
+
+                self.num_is_exact(x) && self.num_is_exact(y) && self.num_cmp(x, y) == Some(0)
+            else false
+
+    // `equal?`: structure compared recursively; it terminates on circular structure, taking a pair
+    // of nodes already under comparison as equal.
+    equal(self, a: Value, b: Value) -> bool
+        var todo: Buf[(Value, Value)] = buf()
+        var seen: Map[(u32, u32), bool] = map()
+        var steps = 0
+
+        todo.push((a, b))
+
+        loop
+            val (x, y) = todo.pop() match
+                Some(p) -> p
+                None -> return true
+
+            if self.eqv(x, y) then continue
+
+            steps += 1
+
+            x match
+                Pair(hx) ->
+                    val hy = y match
+                        Pair(h) -> h
+                        else return false
+
+                    // Only once a structure is big enough to be circular is the seen set kept.
+                    if steps > 1000
+                        if seen.get((hx, hy)).is_some() then continue
+                        seen.put((hx, hy), true)
+
+                    todo.push((self.heap.cdrs[usize(hx)], self.heap.cdrs[usize(hy)]))
+                    todo.push((self.heap.cars[usize(hx)], self.heap.cars[usize(hy)]))
+                Ref(hx) ->
+                    val hy = y match
+                        Ref(h) -> h
+                        else return false
+
+                    self.heap.obj(hx) match
+                        Str(cx) ->
+                            self.heap.obj(hy) match
+                                Str(cy) -> if !(cx == cy) then return false
+                                _ -> return false
+                        Bytes(bx) ->
+                            self.heap.obj(hy) match
+                                Bytes(by) -> if !(bx == by) then return false
+                                _ -> return false
+                        Vec(vx) ->
+                            self.heap.obj(hy) match
+                                Vec(vy) ->
+                                    if vx.len() != vy.len() then return false
+
+                                    if steps > 1000
+                                        val key = (hx | 0x8000_0000, hy | 0x8000_0000)
+
+                                        if seen.get(key).is_some() then continue
+                                        seen.put(key, true)
+
+                                    for i in 0..<vx.len() do todo.push((vx[i], vy[i]))
+                                _ -> return false
+                        else return false
+                else return false
+    end equal
+end Interp
+
+// ----- the core primitives -----
+
+impl Interp
+    register_core(*self)
+        self.reg("eq?", 2, 2, (it, a) -> Ok(Bool(a[0] == a[1])))
+        self.reg("eqv?", 2, 2, (it, a) -> Ok(Bool(it.eqv(a[0], a[1]))))
+        self.reg("equal?", 2, 2, (it, a) -> Ok(Bool(it.equal(a[0], a[1]))))
+        self.reg("not", 1, 1, (it, a) -> Ok(Bool(a[0] == Bool(false))))
+        self.reg("boolean?", 1, 1, (it, a) -> Ok(Bool(a[0] match
+            Bool(_) -> true
+            else false)))
+        self.reg("boolean=?", 2, -1, (it, a) ->
+            for x in a
+                x match
+                    Bool(_) -> ()
+                    else return Err(it.bad("boolean=?", "a boolean", x))
+
+            for i in 1..<a.len
+                if a[i] != a[0] then return Ok(Bool(false))
+
+            Ok(Bool(true)))
+        self.reg("procedure?", 1, 1, (it, a) -> Ok(Bool(it.is_procedure(a[0]))))
+
+        // Pairs and lists.
+        self.reg("pair?", 1, 1, (it, a) -> Ok(Bool(is_pair(a[0]))))
+        self.reg("null?", 1, 1, (it, a) -> Ok(Bool(a[0] == Nil)))
+        self.reg("cons", 2, 2, (it, a) -> Ok(it.cons(a[0], a[1])))
+        self.reg("car", 1, 1, (it, a) -> Ok(it.heap.cars[usize(it.want_pair(a[0], "car")?)]))
+        self.reg("cdr", 1, 1, (it, a) -> Ok(it.heap.cdrs[usize(it.want_pair(a[0], "cdr")?)]))
+        self.reg("set-car!", 2, 2, (it, a) ->
+            it.heap.cars[usize(it.want_pair(a[0], "set-car!")?)] = a[1]
+            Ok(Unspec))
+        self.reg("set-cdr!", 2, 2, (it, a) ->
+            it.heap.cdrs[usize(it.want_pair(a[0], "set-cdr!")?)] = a[1]
+            Ok(Unspec))
+
+        // `c[ad]{2,4}r`: the letters read right to left.
+        for name in ["caar", "cadr", "cdar", "cddr", "caaar", "caadr", "cadar", "caddr", "cdaar", "cdadr", "cddar", "cdddr",
+                "caaaar", "caaadr", "caadar", "caaddr", "cadaar", "cadadr", "caddar", "cadddr", "cdaaar", "cdaadr", "cdadar",
+                "cdaddr", "cddaar", "cddadr", "cdddar", "cddddr"]
+            self.reg(name, 1, 1, (it, a) -> it.cxr(name, a[0]))
+
+        self.reg("list?", 1, 1, (it, a) -> Ok(Bool(it.list_items(a[0]).is_some())))
+        self.reg("list", 0, -1, (it, a) -> Ok(it.list_of(a)))
+        self.reg("make-list", 1, 2, (it, a) ->
+            val n = it.want_index(a[0], "make-list")?
+            val fill = if a.len > 1 then a[1] else Unspec
+            var out = Nil
+
+            for _ in 0..<n do out = it.cons(fill, out)
+            Ok(out))
+        self.reg("length", 1, 1, (it, a) -> Ok(Fix(long(it.want_list(a[0], "length")?.len()))))
+        self.reg("append", 0, -1, (it, a) ->
+            if a.len == 0 then return Ok(Nil)
+
+            var out = a[a.len - 1]
+            var i = a.len - 1
+
+            while i > 0
+                i -= 1
+
+                val items = it.want_list(a[i], "append")?
+
+                out = it.list_tail_of(items.view(), out)
+
+            Ok(out))
+        self.reg("reverse", 1, 1, (it, a) ->
+            var out = Nil
+
+            for x in it.want_list(a[0], "reverse")? do out = it.cons(x, out)
+            Ok(out))
+        self.reg("list-tail", 2, 2, (it, a) ->
+            var x = a[0]
+
+            for _ in 0..<it.want_index(a[1], "list-tail")?
+                x = it.heap.cdrs[usize(it.want_pair(x, "list-tail")?)]
+
+            Ok(x))
+        self.reg("list-ref", 2, 2, (it, a) ->
+            var x = a[0]
+
+            for _ in 0..<it.want_index(a[1], "list-ref")?
+                x = it.heap.cdrs[usize(it.want_pair(x, "list-ref")?)]
+
+            Ok(it.heap.cars[usize(it.want_pair(x, "list-ref")?)]))
+        self.reg("list-set!", 3, 3, (it, a) ->
+            var x = a[0]
+
+            for _ in 0..<it.want_index(a[1], "list-set!")?
+                x = it.heap.cdrs[usize(it.want_pair(x, "list-set!")?)]
+
+            it.heap.cars[usize(it.want_pair(x, "list-set!")?)] = a[2]
+            Ok(Unspec))
+        self.reg("list-copy", 1, 1, (it, a) ->
+            var items: Buf[Value] = buf()
+            var x = a[0]
+
+            while is_pair(x)
+                items.push(it.car(x))
+                x = it.cdr(x)
+
+            Ok(it.list_tail_of(items.view(), x)))
+        self.reg("memq", 2, 2, (it, a) -> Ok(it.mem(a[0], a[1], 0)))
+        self.reg("memv", 2, 2, (it, a) -> Ok(it.mem(a[0], a[1], 1)))
+        self.reg("%member", 2, 2, (it, a) -> Ok(it.mem(a[0], a[1], 2)))
+        self.reg("assq", 2, 2, (it, a) -> Ok(it.ass(a[0], a[1], 0)))
+        self.reg("assv", 2, 2, (it, a) -> Ok(it.ass(a[0], a[1], 1)))
+        self.reg("%assoc", 2, 2, (it, a) -> Ok(it.ass(a[0], a[1], 2)))
+
+        // Symbols.
+        self.reg("symbol?", 1, 1, (it, a) -> Ok(Bool(a[0] match
+            Sym(_) -> true
+            else false)))
+        self.reg("symbol=?", 2, -1, (it, a) ->
+            val first = it.want_sym(a[0], "symbol=?")?
+
+            for i in 1..<a.len
+                if it.want_sym(a[i], "symbol=?")? != first then return Ok(Bool(false))
+
+            Ok(Bool(true)))
+        self.reg("symbol->string", 1, 1, (it, a) -> Ok(it.make_str(it.sym_name(it.want_sym(a[0], "symbol->string")?))))
+        self.reg("string->symbol", 1, 1, (it, a) ->
+            val t = it.str_text(a[0]) match
+                Some(t) -> t
+                None -> return Err(it.bad("string->symbol", "a string", a[0]))
+
+            Ok(it.intern(t)))
+        self.reg("gensym", 0, 1, (it, a) ->
+            it.gensyms += 1
+            // An uninterned symbol: in the table, but under no name `intern` finds.
+            val id = u32(it.syms.len())
+
+            it.syms.push(SymInfo(s"g${it.gensyms}", id, None, false))
+            Ok(Sym(id)))
+
+        // Records.
+        self.reg("%make-rtd", 2, 2, (it, a) ->
+            var fields: Buf[u32] = buf()
+
+            for f in it.want_list(a[1], "define-record-type")? do fields.push(it.want_sym(f, "define-record-type")?)
+
+            Ok(it.heap.alloc(RecType(a[0], fields))))
+        self.reg("%rtd-proc", 3, 3, (it, a) ->
+            val rtd = a[0] match
+                Ref(h) -> h
+                else return Err(it.bad("define-record-type", "a record type", a[0]))
+            val fields = it.heap.obj(rtd) match
+                RecType(_, f) -> f
+                else return Err(it.bad("define-record-type", "a record type", a[0]))
+            val kind = u8(it.want_fix(a[1], "define-record-type")?)
+            var idx: Buf[u32] = buf()
+            var names: Buf[Value] = buf()
+
+            a[2] match
+                Sym(_) -> names.push(a[2])
+                Pair(_) | Nil -> names = it.want_list(a[2], "define-record-type")?
+                else ()
+
+            for n in names
+                val id = it.want_sym(n, "define-record-type")?
+                var found = false
+
+                for i in 0..<fields.len()
+                    if fields[i] == id
+                        idx.push(u32(i))
+                        found = true
+
+                if !found then return Err(it.error_obj("define-record-type: no such field", [n]))
+
+            Ok(it.heap.alloc(RecProc(kind, rtd, idx))))
+
+        // Parameters.
+        self.reg("make-parameter", 1, 2, (it, a) ->
+            val conv = if a.len > 1 then a[1] else Absent
+
+            Ok(it.heap.alloc(Param(a[0], conv))))
+        self.reg("%param-converter", 1, 1, (it, a) -> a[0] match
+            Ref(h) -> it.heap.obj(h) match
+                Param(_, c) -> Ok(if c == Absent then Bool(false) else c)
+                else Err(it.bad("parameterize", "a parameter", a[0]))
+            else Err(it.bad("parameterize", "a parameter", a[0])))
+        self.reg("%param-set!", 2, 2, (it, a) -> a[0] match
+            Ref(h) -> it.heap.obj(h) match
+                Param(_, c) ->
+                    it.heap.set_obj(h, Param(a[1], c))
+                    Ok(Unspec)
+                else Err(it.bad("parameterize", "a parameter", a[0]))
+            else Err(it.bad("parameterize", "a parameter", a[0])))
+        self.reg("%case-lambda", 0, -1, (it, a) ->
+            var procs: Buf[Value] = buf()
+
+            for p in a do procs.push(p)
+            Ok(it.heap.alloc(CaseLam(procs))))
+
+        // Promises (R7RS § 7.3's representation: a box of done-flag and value-or-thunk).
+        self.reg("%make-promise", 2, 2, (it, a) -> Ok(it.heap.alloc(Promise(a[0] != Bool(false), a[1]))))
+        self.reg("promise?", 1, 1, (it, a) -> Ok(Bool(a[0] match
+            Ref(h) -> it.heap.obj(h) match
+                Promise(_, _) -> true
+                else false
+            else false)))
+        self.reg("%promise-done?", 1, 1, (it, a) -> a[0] match
+            Ref(h) -> it.heap.obj(h) match
+                Promise(d, _) -> Ok(Bool(d))
+                else Err(it.bad("force", "a promise", a[0]))
+            else Err(it.bad("force", "a promise", a[0])))
+        self.reg("%promise-value", 1, 1, (it, a) -> a[0] match
+            Ref(h) -> it.heap.obj(h) match
+                Promise(_, v) -> Ok(v)
+                else Err(it.bad("force", "a promise", a[0]))
+            else Err(it.bad("force", "a promise", a[0])))
+        // `(%promise-update! new old)`: old takes new's state, and new shares it from then on.
+        self.reg("%promise-update!", 2, 2, (it, a) ->
+            val (hn, ho) = (a[0], a[1]) match
+                (Ref(x), Ref(y)) -> (x, y)
+                else return Err(it.bad("force", "a promise", a[0]))
+
+            it.heap.set_obj(ho, it.heap.obj(hn))
+            Ok(Unspec))
+
+        // Errors.
+        self.reg("error-object?", 1, 1, (it, a) -> Ok(Bool(it.error_parts(a[0]).is_some())))
+        self.reg("error-object-message", 1, 1, (it, a) -> it.error_parts(a[0]) match
+            Some(p) -> Ok(p.1)
+            None -> Err(it.bad("error-object-message", "an error object", a[0])))
+        self.reg("error-object-irritants", 1, 1, (it, a) -> it.error_parts(a[0]) match
+            Some(p) -> Ok(p.2)
+            None -> Err(it.bad("error-object-irritants", "an error object", a[0])))
+        self.reg("read-error?", 1, 1, (it, a) -> Ok(Bool(it.error_parts(a[0]).map(p -> p.0 == EK_READ).unwrap_or(false))))
+        self.reg("file-error?", 1, 1, (it, a) -> Ok(Bool(it.error_parts(a[0]).map(p -> p.0 == EK_FILE).unwrap_or(false))))
+
+        // Environments, which this interpreter has one of.
+        self.reg("interaction-environment", 0, 0, (it, a) -> Ok(Unspec))
+        self.reg("scheme-report-environment", 0, 1, (it, a) -> Ok(Unspec))
+        self.reg("null-environment", 0, 1, (it, a) -> Ok(Unspec))
+        self.reg("environment", 0, -1, (it, a) -> Ok(Unspec))
+
+        // The heap, for measuring it.
+        self.reg("%collect", 0, 0, (it, a) ->
+            val live = it.collect()
+
+            Ok(it.list_of([Fix(long(live.0)), Fix(long(live.1))])))
+        self.reg("%heap-size", 0, 0, (it, a) -> Ok(it.list_of([Fix(long(it.heap.cars.len())), Fix(long(it.heap.objs.len()))])))
+    end register_core
+
+    private cxr(*self, name: string, v: Value) -> Result[Value, Value]
+        var x = v
+        val b = name.bytes
+        var i = b.len - 1
+
+        while i > 1
+            i -= 1
+
+            val h = it_pair(self, x, name)?
+
+            x = if b[i] == u8('a') then self.heap.cars[usize(h)] else self.heap.cdrs[usize(h)]
+
+        Ok(x)
+
+    // `memq` (0), `memv` (1), `member` (2) of `x` in `l`.
+    private mem(self, x: Value, l: Value, kind: int) -> Value
+        var p = l
+
+        while is_pair(p)
+            val y = self.car(p)
+
+            if (kind == 0 && x == y) || (kind == 1 && self.eqv(x, y)) || (kind == 2 && self.equal(x, y)) then return p
+
+            p = self.cdr(p)
+
+        Bool(false)
+
+    private ass(self, x: Value, l: Value, kind: int) -> Value
+        var p = l
+
+        while is_pair(p)
+            val e = self.car(p)
+
+            if is_pair(e)
+                val y = self.car(e)
+
+                if (kind == 0 && x == y) || (kind == 1 && self.eqv(x, y)) || (kind == 2 && self.equal(x, y)) then return e
+
+            p = self.cdr(p)
+
+        Bool(false)
+
+    // The kind, message and irritants of an error object.
+    error_parts(self, v: Value) -> Option[(u8, Value, Value)] = v match
+        Ref(h) -> self.heap.obj(h) match
+            Error(k, m, i) -> Some((k, m, i))
+            else None
+        else None
+
+    // A record procedure called with the values at `base + 1` onwards.
+    record_proc(*self, kind: u8, rtd: u32, idx: Buf[u32], base: u32) -> Result[unit, Value]
+        val b = usize(base)
+        val n = self.vals.len() - b - 1
+        val nfields = self.heap.obj(rtd) match
+            RecType(_, f) -> f.len()
+            else 0
+        val r = if kind == RP_MAKE
+            if n != idx.len() then return Err(self.error_obj(s"record constructor: ${idx.len()} arguments expected, $n given", []))
+
+            var fields: Buf[Value] = buf()
+
+            for _ in 0..<nfields do fields.push(Bool(false))
+            for i in 0..<n do fields[usize(idx[i])] = self.vals[b + 1 + i]
+
+            self.heap.alloc(Record(rtd, fields))
+        elif kind == RP_TEST
+            if n != 1 then return Err(self.error_obj("record predicate: one argument expected", []))
+
+            Bool(self.record_fields(self.vals[b + 1], rtd).is_some())
+        else
+            val want: usize = if kind == RP_GET then 1 else 2
+
+            if n != want then return Err(self.error_obj("record accessor: wrong number of arguments", []))
+
+            val fields = self.record_fields(self.vals[b + 1], rtd) match
+                Some(f) -> f
+                None -> return Err(self.error_obj("record accessor: not a record of this type", [self.vals[b + 1]]))
+
+            if kind == RP_GET
+                fields[usize(idx[0])]
+            else
+                fields[usize(idx[0])] = self.vals[b + 2]
+                Unspec
+
+        self.vals.truncate(b)
+        self.acc = r
+        self.returning = true
+        Ok(())
+    end record_proc
+
+    private record_fields(self, v: Value, rtd: u32) -> Option[Buf[Value]] = v match
+        Ref(h) -> self.heap.obj(h) match
+            Record(t, f) -> if t == rtd then Some(f) else None
+            else None
+        else None
+end Interp
+
+private it_pair(it: *Interp, v: Value, who: string) -> Result[u32, Value] = it.want_pair(v, who)

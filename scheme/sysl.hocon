@@ -1,0 +1,24 @@
+// The interpreter (module `sh.sysl.scheme`); the command `scheme` is `bin/scheme.sysl`.
+//
+// Its tests are the areas one by one (reader, printer, numbers, syntax, control, the collector), the
+// programs under `tests/conformance/`, each held to its `.out`, and the heap measurements that show
+// cycles are reclaimed.
+
+package {
+  name    = "scheme"
+  version = "0.1.0"
+  sysl    = "0.15.0"
+}
+
+optimization = "2"
+
+// **`heap`** for the interpreter's own heap and its tables; **`os`** for `load`, the command's files
+// and the console.
+requires {
+  heap = true
+  os   = true
+}
+
+dependencies {
+  parsing { git = "github.com/sysl-lang/parsing", version = "0.15.2" }
+}

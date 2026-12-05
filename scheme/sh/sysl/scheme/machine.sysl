@@ -1,0 +1,720 @@
+module sh.sysl.scheme
+
+// The machine: the node tree run with an explicit continuation.
+//
+// **The continuation is a stack of `Frame`s and a stack of operand values, both sysl buffers**, not
+// sysl's own call stack. Evaluating a node either produces a value at once (a constant, a variable,
+// a `lambda`) or pushes a frame saying what to do with its sub-node's value and moves to the
+// sub-node. A procedure call pushes nothing of its own, so **a call in tail position grows neither
+// stack**: proper tail calls are the shape of the loop, not an optimisation. A deep non-tail
+// recursion grows the frame buffer on the heap, never the C stack.
+//
+// **`call/cc` copies both stacks into a continuation object**, and invoking one copies them back, so
+// a continuation is re-entrant as often as it is invoked (generators, backtracking, re-entry after
+// escape). The cost is linear in the depth at capture and at each invocation. `dynamic-wind` keeps
+// the list of winders in a register the continuation captures; invoking a continuation runs the
+// `after` thunks being left and the `before` thunks being entered, each as an ordinary call, before
+// the stacks are replaced.
+//
+// The collector (`gc.sysl`) runs only at the top of the loop, where every live value is in a
+// register, a stack, a global or a constant: primitives may allocate freely without rooting
+// anything.
+
+import sysl.buf.{Buf, buf}
+
+enum Frame
+    // Choose a branch of the `NIf` `n`.
+    FIf(n: &Node, env: u32)
+    // Run part `i` of the `NSeq` `n` next.
+    FSeq(n: &Node, i: u32, env: u32)
+    // The value of operand `i` of the call or `let` `n` arrives; operands go from `base` of the
+    // value stack.
+    FArg(n: &Node, i: u32, env: u32, base: u32)
+    FSetLocal(depth: u32, idx: u32, env: u32)
+    FSetGlobal(cell: u32, define: bool)
+    FAnd(n: &Node, i: u32, env: u32)
+    FOr(n: &Node, i: u32, env: u32)
+    // Put the handler list back.
+    FHandlers(h: Value)
+    // A handler returned from a non-continuable `raise` of `obj`.
+    FRaised(obj: Value)
+    // `dynamic-wind`: `before` returned; `after` ran (return `v`).
+    FWindIn(before: Value, thunk: Value, after: Value)
+    FWindOut(after: Value)
+    FReturn(v: Value)
+    // `call-with-values`: hand what arrives to `consumer`.
+    FCwv(consumer: Value)
+    // The winding steps still to run before continuation `k` gets `v` (`k` not a continuation: exit
+    // with `v`).
+    FRewind(steps: Value, k: Value, v: Value)
+    // The forms of a file still to run.
+    FLoad(forms: Value)
+end Frame
+
+// The control primitives, which the machine runs itself because they call procedures or replace
+// the continuation. They are registered first, so their ids are these.
+val C_APPLY: u32 = 0
+val C_CALLCC: u32 = 1
+val C_VALUES: u32 = 2
+val C_CWV: u32 = 3
+val C_DYNWIND: u32 = 4
+val C_WEH: u32 = 5
+val C_RAISE: u32 = 6
+val C_RAISEC: u32 = 7
+val C_ERROR: u32 = 8
+val C_EVAL: u32 = 9
+val C_LOAD: u32 = 10
+val C_EXIT: u32 = 11
+val C_EMERGENCY_EXIT: u32 = 12
+val C_CALLCC2: u32 = 13
+val N_CONTROL: u32 = 14
+
+val CONTROL_NAMES: [14]string = ["apply", "call-with-current-continuation", "values", "call-with-values", "dynamic-wind",
+    "with-exception-handler", "raise", "raise-continuable", "error", "eval", "load", "exit", "emergency-exit", "call/cc"]
+
+// Whether a node's value is had without a frame.
+private is_simple(n: &Node) -> bool = n match
+    NConst(_) | NLocal(_, _) | NGlobal(_) | NLambda(_) -> true
+    else false
+
+impl Interp
+    // Runs `n` in the global environment to the end. Answers its value, or the object raised and
+    // not handled.
+    execute(*self, n: &Node) -> Result[Value, Value]
+        self.frames.clear()
+        self.vals.clear()
+        self.node = n
+        self.env = NONE
+        self.returning = false
+        self.winders = Nil
+        self.handlers = Nil
+        self.run()
+
+    // Runs the forms of `forms` (a list) one after another, each compiled when the one before it has
+    // run, so that a definition or a macro is in force for the forms after it.
+    execute_forms(*self, forms: Value) -> Result[Value, Value]
+        self.frames.clear()
+        self.vals.clear()
+        self.frames.push(FLoad(forms))
+        self.acc= Unspec
+        self.env = NONE
+        self.returning = true
+        self.winders = Nil
+        self.handlers = Nil
+        self.run()
+
+    private run(*self) -> Result[Value, Value]
+        loop
+            if self.heap.since_gc >= self.heap.threshold then self.collect()
+
+            if self.exit_code.is_some()
+                self.frames.clear()
+                self.vals.clear()
+                return Ok(Unspec)
+
+            val r = if self.returning
+                if self.frames.is_empty() then return Ok(self.acc)
+
+                self.step_return()
+            else
+                self.step_eval()
+
+            r match
+                Ok(()) -> ()
+                Err(obj) ->
+                    val handled = self.raise(obj, false) match
+                        Ok(h) -> h
+                        Err(o2) ->
+                            self.frames.clear()
+                            self.vals.clear()
+                            return Err(o2)
+
+                    if !handled
+                        self.frames.clear()
+                        self.vals.clear()
+                        return Err(obj)
+
+    // The value `v` arrives at the top frame.
+    private ret(*self, v: Value)
+        self.acc= v
+        self.returning = true
+
+    private error_value(*self, msg: string, irr: []const Value) -> Value = self.error_obj(msg, irr)
+
+    // The variable at `depth`, `idx` from `env`.
+    private local(self, env: u32, depth: u32, idx: u32) -> Value
+        var e = env
+
+        for _ in 0..<depth
+            e = self.heap.objs[usize(e)] match
+                Env(_, p) -> p
+                else NONE
+
+        self.heap.objs[usize(e)] match
+            Env(slots, _) -> slots[usize(idx)]
+            else Undef
+
+    private set_local(*self, env: u32, depth: u32, idx: u32, v: Value)
+        var e = env
+
+        for _ in 0..<depth
+            e = self.heap.objs[usize(e)] match
+                Env(_, p) -> p
+                else NONE
+
+        self.heap.objs[usize(e)] match
+            Env(slots, _) -> slots[usize(idx)] = v
+            else ()
+
+    // The value of a simple node.
+    private simple(*self, n: &Node, env: u32) -> Result[Value, Value]
+        n match
+            NConst(v) -> Ok(v)
+            NLocal(d, i) ->
+                val v = self.local(env, d, i)
+
+                if v == Undef then return Err(self.error_value("a variable is used before its definition", []))
+                Ok(v)
+            NGlobal(c) ->
+                val v = self.cells[usize(c)]
+
+                if v == Undef then return Err(self.error_value(s"unbound variable: ${self.sym_name(self.cell_names[usize(c)])}", []))
+                Ok(v)
+            NLambda(lam) -> Ok(self.heap.alloc(Closure(lam, env)))
+            else Ok(Unspec)
+
+    private step_eval(*self) -> Result[unit, Value]
+        val n = self.node
+        val env = self.env
+
+        n match
+            NConst(v) -> self.ret(v)
+            NLocal(_, _) | NGlobal(_) | NLambda(_) -> self.ret(self.simple(n, env)?)
+            NSetLocal(d, i, e) ->
+                if is_simple(e)
+                    val v = self.simple(e, env)?
+
+                    self.set_local(env, d, i, v)
+                    self.ret(Unspec)
+                else
+                    self.frames.push(FSetLocal(d, i, env))
+                    self.node = e
+            NSetGlobal(c, e) ->
+                self.frames.push(FSetGlobal(c, false))
+                self.node = e
+            NDefine(c, e) ->
+                self.frames.push(FSetGlobal(c, true))
+                self.node = e
+            NIf(c, t, e) ->
+                if is_simple(c)
+                    self.node = if is_true(self.simple(c, env)?) then t else e
+                else
+                    self.frames.push(FIf(n, env))
+                    self.node = c
+            NSeq(body) ->
+                self.frames.push(FSeq(n, 1, env))
+                self.node = body[0]
+            NCall(_, _) -> self.operands(n, 0, env, u32(self.vals.len()))?
+            NLet(_, _) ->
+                val base = u32(self.vals.len())
+
+                self.vals.push(Unspec)
+                self.operands(n, 1, env, base)?
+            NAnd(es) ->
+                self.frames.push(FAnd(n, 1, env))
+                self.node = es[0]
+            NOr(es) ->
+                self.frames.push(FOr(n, 1, env))
+                self.node = es[0]
+
+        Ok(())
+    end step_eval
+
+    // Operand `i` onwards of the call or `let` `n` (0 is the operator): the simple ones pushed at
+    // once, the first that is not evaluated under a frame; once all are in, the call is made.
+    private operands(*self, n: &Node, from: u32, env: u32, base: u32) -> Result[unit, Value]
+        val (f, args): (&Node, Buf[&Node]) = n match
+            NCall(f, args) -> (f, args)
+            NLet(_, args) -> (NConst(Unspec), args)
+            else return Ok(())
+        var i = from
+
+        while usize(i) <= args.len()
+            val e = if i == 0 then f else args[usize(i) - 1]
+
+            if is_simple(e)
+                self.vals.push(self.simple(e, env)?)
+                i += 1
+            else
+                self.frames.push(FArg(n, i, env, base))
+                self.node = e
+                self.returning = false
+                return Ok(())
+
+        n match
+            NLet(lam, _) -> self.enter(lam, base, env)
+            else self.apply(base)
+    end operands
+
+    // A frame for `lam` from the values at `base + 1` onwards, around `parent`, and its body next.
+    private enter(*self, lam: &Lambda, base: u32, parent: u32) -> Result[unit, Value]
+        val n = self.vals.len() - usize(base) - 1
+        val nreq = usize(lam.nreq)
+
+        if n < nreq || (!lam.rest && n > nreq)
+            val name = if lam.name == NONE then self.intern("anonymous") else Sym(lam.name)
+
+            return Err(self.error_value(s"wrong number of arguments: ${nreq}${if lam.rest then "+" else ""} expected, $n given", [name]))
+
+        var slots: Buf[Value] = buf()
+
+        slots.reserve(usize(lam.nslots))
+
+        for i in 0..<nreq do slots.push(self.vals[usize(base) + 1 + i])
+
+        if lam.rest
+            var rest = Nil
+            var k = self.vals.len()
+
+            while k > usize(base) + 1 + nreq
+                k -= 1
+                rest = self.cons(self.vals[k], rest)
+
+            slots.push(rest)
+
+        while slots.len() < usize(lam.nslots) do slots.push(Undef)
+
+        self.vals.truncate(usize(base))
+
+        val e = self.heap.alloc(Env(slots, parent)) match
+            Ref(h) -> h
+            else NONE
+
+        self.node = lam.body
+        self.env = e
+        self.returning = false
+        Ok(())
+    end enter
+
+    // Calls the procedure at `base` of the value stack with the values above it.
+    apply(*self, base: u32) -> Result[unit, Value]
+        val f = self.vals[usize(base)]
+        val b = usize(base)
+
+        f match
+            Prim(id) ->
+                if id < N_CONTROL then return self.control(id, base)
+
+                val p = self.prims[usize(id)]
+                val n = self.vals.len() - b - 1
+
+                if n < usize(p.min) || (p.max >= 0 && n > usize(p.max))
+                    return Err(self.error_value(s"${p.name}: wrong number of arguments ($n given)", []))
+
+                val args = self.vals.view()[b + 1..]
+                val r = p.f(self, args)?
+
+                self.vals.truncate(b)
+                self.ret(r)
+                Ok(())
+            Ref(h) ->
+                self.heap.obj(h) match
+                    Closure(lam, env) -> self.enter(lam, base, env)
+                    Cont(_, _, _, _) ->
+                        val v = self.arg_values(b + 1)
+
+                        self.vals.truncate(b)
+                        self.throw(f, v)
+                    Param(v, _) ->
+                        self.vals.truncate(b)
+                        self.ret(v)
+                        Ok(())
+                    RecProc(kind, rtd, idx) -> self.record_proc(kind, rtd, idx, base)
+                    CaseLam(procs) ->
+                        val n = self.vals.len() - b - 1
+
+                        for p in procs
+                            if self.accepts(p, n)
+                                self.vals[b] = p
+                                return self.apply(base)
+
+                        Err(self.error_value(s"case-lambda: no clause takes $n arguments", []))
+                    else Err(self.error_value("not a procedure", [f]))
+            else Err(self.error_value("not a procedure", [f]))
+    end apply
+
+    // Whether the closure `p` takes `n` arguments.
+    private accepts(self, p: Value, n: usize) -> bool = p match
+        Ref(h) -> self.heap.obj(h) match
+            Closure(lam, _) -> n == usize(lam.nreq) || (lam.rest && n >= usize(lam.nreq))
+            else true
+        else true
+
+    // The values from `from` up the value stack as one value: itself if there is one, a `Values`
+    // object otherwise.
+    private arg_values(*self, from: usize) -> Value
+        if self.vals.len() == from + 1 then return self.vals[from]
+
+        var items: Buf[Value] = buf()
+
+        for i in from..<self.vals.len() do items.push(self.vals[i])
+        self.heap.alloc(Values(items))
+
+    // Calls `f` with no arguments.
+    private call0(*self, f: Value) -> Result[unit, Value]
+        val base = u32(self.vals.len())
+
+        self.vals.push(f)
+        self.apply(base)
+
+    private call1(*self, f: Value, a: Value) -> Result[unit, Value]
+        val base = u32(self.vals.len())
+
+        self.vals.push(f)
+        self.vals.push(a)
+        self.apply(base)
+
+    private control(*self, id: u32, base: u32) -> Result[unit, Value]
+        val b = usize(base)
+        val n = self.vals.len() - b - 1
+        val a0 = if n > 0 then self.vals[b + 1] else Unspec
+        val a1 = if n > 1 then self.vals[b + 2] else Unspec
+        val a2 = if n > 2 then self.vals[b + 3] else Unspec
+
+        if id == C_APPLY
+            if n < 1 then return Err(self.error_value("apply: no procedure", []))
+
+            // `(apply f a ... list)`: the list spread onto the stack.
+            var spread: Buf[Value] = buf()
+
+            for i in b + 1..<self.vals.len() do spread.push(self.vals[i])
+
+            val last = if spread.len() > 1 then spread.pop().unwrap_or(Nil) else Nil
+            val tail = self.list_items(last) match
+                Some(t) -> t
+                None -> return Err(self.error_value("apply: the last argument is not a list", [last]))
+
+            self.vals.truncate(b)
+
+            for x in spread do self.vals.push(x)
+            for x in tail do self.vals.push(x)
+
+            return self.apply(base)
+
+        if id == C_CALLCC || id == C_CALLCC2
+            if n != 1 then return Err(self.error_value("call/cc: one procedure expected", []))
+
+            self.vals.truncate(b)
+
+            val k = self.heap.alloc(Cont(self.frames.copy(), self.vals.copy(), self.winders, self.handlers))
+
+            return self.call1(a0, k)
+
+        if id == C_VALUES
+            val v = if n == 1 then a0 else self.arg_values(b + 1)
+
+            self.vals.truncate(b)
+            self.ret(v)
+            return Ok(())
+
+        if id == C_CWV
+            if n != 2 then return Err(self.error_value("call-with-values: two procedures expected", []))
+
+            self.vals.truncate(b)
+            self.frames.push(FCwv(a1))
+            return self.call0(a0)
+
+        if id == C_DYNWIND
+            if n != 3 then return Err(self.error_value("dynamic-wind: three thunks expected", []))
+
+            self.vals.truncate(b)
+            self.frames.push(FWindIn(a0, a1, a2))
+            return self.call0(a0)
+
+        if id == C_WEH
+            if n != 2 then return Err(self.error_value("with-exception-handler: a handler and a thunk expected", []))
+
+            self.vals.truncate(b)
+            self.frames.push(FHandlers(self.handlers))
+            self.handlers = self.cons(a0, self.handlers)
+            return self.call0(a1)
+
+        if id == C_RAISE || id == C_RAISEC
+            if n != 1 then return Err(self.error_value("raise: one object expected", []))
+
+            self.vals.truncate(b)
+
+            if id == C_RAISE then return Err(a0)
+
+            return self.raise(a0, true) match
+                Ok(true) -> Ok(())
+                Ok(false) -> Err(a0)
+                Err(e) -> Err(e)
+
+        if id == C_ERROR
+            if n < 1 then return Err(self.error_value("error: no message", []))
+
+            var irr: Buf[Value] = buf()
+
+            for i in b + 2..<self.vals.len() do irr.push(self.vals[i])
+
+            val l = self.list_of(irr.view())
+            val e = self.heap.alloc(Error(EK_ERROR, a0, l))
+
+            self.vals.truncate(b)
+            return Err(e)
+
+        if id == C_EVAL
+            if n < 1 || n > 2 then return Err(self.error_value("eval: an expression and an environment expected", []))
+
+            self.vals.truncate(b)
+
+            val node = self.compile_top(a0) match
+                Ok(nd) -> nd
+                Err(msg) -> return Err(self.error_value(msg, []))
+
+            self.node = node
+            self.env = NONE
+            self.returning = false
+            return Ok(())
+
+        if id == C_LOAD
+            if n < 1 then return Err(self.error_value("load: a file name expected", []))
+
+            val path = self.str_text(a0) match
+                Some(p) -> p
+                None -> return Err(self.error_value("load: a file name is a string", [a0]))
+            val forms = self.read_file_forms(path) match
+                Ok(f) -> f
+                Err(msg) -> return Err(self.error_kind(EK_FILE, msg, [a0]))
+
+            self.vals.truncate(b)
+            self.frames.push(FLoad(self.list_of(forms.view())))
+            self.ret(Unspec)
+            return Ok(())
+
+        if id == C_EXIT || id == C_EMERGENCY_EXIT
+            val code = if n == 0 then Fix(0) else a0
+
+            self.vals.truncate(b)
+
+            if id == C_EMERGENCY_EXIT
+                self.exit_code = Some(exit_status(code))
+                return Ok(())
+
+            // The `after` thunks of every winder still in force run first.
+            val steps = self.wind_steps(self.winders, Nil)
+
+            self.frames.push(FRewind(steps, Bool(false), code))
+            self.ret(Unspec)
+            return Ok(())
+
+        Err(self.error_value("unknown control primitive", []))
+    end control
+
+    // Raises `obj` to the innermost handler, which runs with the handlers outside it in force.
+    // Answers false if there is no handler.
+    raise(*self, obj: Value, continuable: bool) -> Result[bool, Value]
+        if self.handlers == Nil then return Ok(false)
+
+        val h = self.car(self.handlers)
+
+        self.frames.push(FHandlers(self.handlers))
+
+        if !continuable then self.frames.push(FRaised(obj))
+
+        self.handlers = self.cdr(self.handlers)
+        self.call1(h, obj)?
+        Ok(true)
+
+    // The winding steps from the winder list `from` to `to`: each `after` of `from` being left,
+    // innermost first, then each `before` of `to` being entered, outermost first. A step is
+    // `(thunk . winders-in-force-while-it-runs)`.
+    private wind_steps(*self, from: Value, to: Value) -> Value
+        var lf = 0
+        var lt = 0
+        var x = from
+
+        while is_pair(x)
+            lf += 1
+            x = self.cdr(x)
+
+        x = to
+
+        while is_pair(x)
+            lt += 1
+            x = self.cdr(x)
+
+        var a = from
+        var b = to
+        var leaving: Buf[Value] = buf()
+        var entering: Buf[Value] = buf()
+
+        while lf > lt
+            leaving.push(a)
+            a = self.cdr(a)
+            lf -= 1
+
+        while lt > lf
+            entering.push(b)
+            b = self.cdr(b)
+            lt -= 1
+
+        while a != b
+            leaving.push(a)
+            entering.push(b)
+            a = self.cdr(a)
+            b = self.cdr(b)
+
+        var steps: Buf[Value] = buf()
+
+        for w in leaving do steps.push(self.cons(self.cdr(self.car(w)), self.cdr(w)))
+
+        var i = entering.len()
+
+        while i > 0
+            i -= 1
+
+            val w = entering[i]
+
+            steps.push(self.cons(self.car(self.car(w)), self.cdr(w)))
+
+        self.list_of(steps.view())
+    end wind_steps
+
+    // Hands `v` to the continuation `k`, through the winding steps between here and there.
+    private throw(*self, k: Value, v: Value) -> Result[unit, Value]
+        val target = k match
+            Ref(h) -> self.heap.obj(h) match
+                Cont(_, _, w, _) -> w
+                else Nil
+            else Nil
+        val steps = self.wind_steps(self.winders, target)
+
+        self.frames.push(FRewind(steps, k, v))
+        self.ret(Unspec)
+        Ok(())
+
+    private step_return(*self) -> Result[unit, Value]
+        val fr = self.frames.pop().unwrap_or(FReturn(Unspec))
+        val v = self.acc
+
+        fr match
+            FIf(n, env) ->
+                n match
+                    NIf(_, t, e) ->
+                        self.node = if is_true(v) then t else e
+                        self.env = env
+                        self.returning = false
+                    else ()
+            FSeq(n, i, env) ->
+                n match
+                    NSeq(body) ->
+                        if usize(i) + 1 < body.len() then self.frames.push(FSeq(n, i + 1, env))
+
+                        self.node = body[usize(i)]
+                        self.env = env
+                        self.returning = false
+                    else ()
+            FArg(n, i, env, base) ->
+                self.vals.push(v)
+                self.env = env
+                self.operands(n, i + 1, env, base)?
+            FSetLocal(d, i, env) ->
+                self.set_local(env, d, i, v)
+                self.ret(Unspec)
+            FSetGlobal(c, define) ->
+                if !define && self.cells[usize(c)] == Undef
+                    return Err(self.error_value(s"set!: unbound variable: ${self.sym_name(self.cell_names[usize(c)])}", []))
+
+                self.cells[usize(c)] = v
+                self.ret(Unspec)
+            FAnd(n, i, env) ->
+                if !is_true(v) then return Ok(())
+
+                n match
+                    NAnd(es) ->
+                        if usize(i) + 1 < es.len() then self.frames.push(FAnd(n, i + 1, env))
+
+                        self.node = es[usize(i)]
+                        self.env = env
+                        self.returning = false
+                    else ()
+            FOr(n, i, env) ->
+                if is_true(v) then return Ok(())
+
+                n match
+                    NOr(es) ->
+                        if usize(i) + 1 < es.len() then self.frames.push(FOr(n, i + 1, env))
+
+                        self.node = es[usize(i)]
+                        self.env = env
+                        self.returning = false
+                    else ()
+            FHandlers(h) -> self.handlers = h
+            FRaised(obj) -> return Err(self.error_value("a handler returned from a non-continuable raise", [obj]))
+            FWindIn(before, thunk, after) ->
+                self.winders = self.cons(self.cons(before, after), self.winders)
+                self.frames.push(FWindOut(after))
+                self.call0(thunk)?
+            FWindOut(after) ->
+                self.winders = self.cdr(self.winders)
+                self.frames.push(FReturn(v))
+                self.call0(after)?
+            FReturn(r) -> self.ret(r)
+            FCwv(consumer) ->
+                val base = u32(self.vals.len())
+
+                self.vals.push(consumer)
+
+                v match
+                    Ref(h) ->
+                        self.heap.obj(h) match
+                            Values(items) -> for it in items do self.vals.push(it)
+                            _ -> self.vals.push(v)
+                    else self.vals.push(v)
+
+                self.apply(base)?
+            FRewind(steps, k, kv) ->
+                if steps == Nil
+                    k match
+                        Ref(h) ->
+                            self.heap.obj(h) match
+                                Cont(frames, vals, w, hs) ->
+                                    self.frames = frames.copy()
+                                    self.vals = vals.copy()
+                                    self.winders = w
+                                    self.handlers = hs
+                                    self.ret(kv)
+                                else ()
+                        else
+                            self.exit_code = Some(exit_status(kv))
+                    return Ok(())
+
+                val step = self.car(steps)
+
+                self.winders = self.cdr(step)
+                self.frames.push(FRewind(self.cdr(steps), k, kv))
+                self.call0(self.car(step))?
+            FLoad(forms) ->
+                if forms == Nil then return Ok(())
+
+                self.frames.push(FLoad(self.cdr(forms)))
+
+                val node = self.compile_top(self.car(forms)) match
+                    Ok(nd) -> nd
+                    Err(msg) -> return Err(self.error_value(msg, []))
+
+                self.node = node
+                self.env = NONE
+                self.returning = false
+
+        Ok(())
+    end step_return
+end Interp
+
+// The process status `exit` gives for `v`: 0 for `#t` or no value, 1 for `#f`, the number itself.
+exit_status(v: Value) -> int = v match
+    Fix(n) -> int(n)
+    Bool(b) -> if b then 0 else 1
+    else 0

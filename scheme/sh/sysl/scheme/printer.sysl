@@ -1,0 +1,319 @@
+module sh.sysl.scheme
+
+// `display` and `write` (R7RS § 6.13.3). Both terminate on circular structure: a pair or vector that
+// is reached again while it is still being written gets a datum label, `#n=` where it is first
+// written and `#n#` where it recurs, as `write` must and as `display` may. Structure that is only
+// shared, not circular, is written in full, as `write` (not `write-shared`) does.
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// The handle of a pair or vector as one key: the space in the top bit.
+private key_of(v: Value) -> Option[u64] = v match
+    Pair(h) -> Some(u64(h))
+    Ref(h) -> Some(u64(h) | (u64(1) << 40))
+    else None
+
+struct Printer
+    out: Buf[u8]
+    write: bool
+    // The nodes that need a label, and the label each got once written (-1 not yet).
+    labels: Map[u64, long]
+    next_label: long
+
+impl Interp
+    // `v` as `display` (`write` false) or `write` shows it, appended to `out`.
+    print_value(self, v: Value, out: Buf[u8], write: bool)
+        var p = Printer(out, write, self.cycle_nodes(v), 0)
+
+        self.print_into(&p, v)
+
+    // `v` as text.
+    show(self, v: Value, write: bool) -> string
+        var b: Buf[u8] = buf()
+
+        self.print_value(v, b, write)
+        string_of_bytes(b)
+
+    // The pairs and vectors of `v` that are reached again while still being walked: the ones on a
+    // cycle. A depth-first walk with an explicit stack, so a list a million long is no deeper than
+    // one.
+    private cycle_nodes(self, v: Value) -> Map[u64, long]
+        var out: Map[u64, long] = map()
+
+        if key_of(v).is_none() then return out
+
+        // 1 while on the walk's path, 2 once left.
+        var state: Map[u64, u8] = map()
+        // The node, and whether its children have been pushed.
+        var stack: Buf[(Value, bool)] = buf()
+
+        stack.push((v, false))
+
+        loop
+            val top = stack.pop() match
+                Some(t) -> t
+                None -> break
+            val k = key_of(top.0) match
+                Some(k) -> k
+                None -> continue
+
+            if top.1
+                state.put(k, 2)
+                continue
+
+            state.get(k) match
+                Some(1) ->
+                    out.put(k, -1)
+                    continue
+                Some(_) -> continue
+                None -> ()
+
+            val kids = self.children(top.0)
+
+            if kids.is_empty()
+                state.put(k, 2)
+                continue
+
+            state.put(k, 1)
+            stack.push((top.0, true))
+
+            for c in kids
+                key_of(c) match
+                    Some(ck) ->
+                        state.get(ck) match
+                            Some(1) -> out.put(ck, -1)
+                            Some(_) -> ()
+                            None -> stack.push((c, false))
+                    None -> ()
+
+        out
+    end cycle_nodes
+
+    private children(self, v: Value) -> Buf[Value]
+        var out: Buf[Value] = buf()
+
+        v match
+            Pair(h) ->
+                out.push(self.heap.cdrs[usize(h)])
+                out.push(self.heap.cars[usize(h)])
+            Ref(h) ->
+                self.heap.obj(h) match
+                    Vec(items) -> for it in items do out.push(it)
+                    _ -> ()
+            else ()
+
+        out
+
+    // Writes the label of `v` if it has one: `#n#` if it was written already (and answers true: the
+    // caller writes nothing more), `#n=` if this is its first time.
+    private label(self, p: *Printer, v: Value) -> bool
+        val k = key_of(v) match
+            Some(k) -> k
+            None -> return false
+
+        p.labels.get(k) match
+            Some(n) ->
+                if n >= 0
+                    emit(p, s"#$n#")
+                    return true
+
+                val m = p.next_label
+
+                p.next_label += 1
+                p.labels.put(k, m)
+                emit(p, s"#$m=")
+                false
+            None -> false
+
+    private print_into(self, p: *Printer, v: Value)
+        v match
+            Nil -> emit(p, "()")
+            Unspec -> emit(p, "#<unspecified>")
+            Undef -> emit(p, "#<undefined>")
+            Eof -> emit(p, "#<eof>")
+            Absent -> emit(p, "#<absent>")
+            Bool(b) -> emit(p, if b then "#t" else "#f")
+            Fix(n) -> emit(p, s"$n")
+            Flo(x) -> emit(p, flo_text(x))
+            Chr(c) ->
+                if p.write
+                    emit(p, "#\\")
+
+                    char_name(c) match
+                        Some(n) -> emit(p, n)
+                        None ->
+                            if c < 32 then emit(p, s"x${hex_text(c)}") else push_utf8(p.out, c)
+                else
+                    push_utf8(p.out, c)
+            Sym(id) ->
+                val name = self.sym_name(id)
+
+                if p.write && symbol_needs_bars(name) then emit(p, s"|$name|") else emit(p, name)
+            Prim(id) -> emit(p, s"#<procedure ${self.prim_name(id)}>")
+            Pair(_) ->
+                if self.label(p, v) then return
+                self.print_list(p, v)
+            Ref(h) ->
+                if self.label(p, v) then return
+                self.print_obj(p, h)
+
+    private print_list(self, p: *Printer, v: Value)
+        // `'x` and its kin, written back as they were read.
+        val head = self.car(v)
+        val rest = self.cdr(v)
+
+        head match
+            Sym(id) ->
+                val name = self.sym_name(id)
+                val abbrev = if name == "quote" then "'" elif name == "quasiquote" then "`" elif name == "unquote" then "," elif name == "unquote-splicing" then ",@" else ""
+
+                if abbrev != "" && is_pair(rest) && self.cdr(rest) == Nil && key_of(rest).map(k -> p.labels.get(k).is_none()).unwrap_or(true)
+                    emit(p, abbrev)
+                    self.print_into(p, self.car(rest))
+                    return
+            else ()
+
+        emit(p, "(")
+
+        var x = v
+        var first = true
+
+        loop
+            if !first then emit(p, " ")
+
+            first = false
+            self.print_into(p, self.car(x))
+
+            val d = self.cdr(x)
+
+            d match
+                Nil -> break
+                Pair(_) ->
+                    val labelled = key_of(d).map(k -> p.labels.get(k).is_some()).unwrap_or(false)
+
+                    if labelled
+                        emit(p, " . ")
+                        self.print_into(p, d)
+                        break
+
+                    x = d
+                else
+                    emit(p, " . ")
+                    self.print_into(p, d)
+                    break
+
+        emit(p, ")")
+    end print_list
+
+    private print_obj(self, p: *Printer, h: u32)
+        self.heap.obj(h) match
+            Str(cs) ->
+                if !p.write
+                    for c in cs do push_utf8(p.out, c)
+                    return
+
+                emit(p, "\"")
+
+                for c in cs
+                    if c == u32('"')
+                        emit(p, "\\\"")
+                    elif c == u32('\\')
+                        emit(p, "\\\\")
+                    elif c == 10
+                        emit(p, "\\n")
+                    elif c == 9
+                        emit(p, "\\t")
+                    elif c == 13
+                        emit(p, "\\r")
+                    elif c < 32
+                        emit(p, s"\\x${hex_text(c)};")
+                    else
+                        push_utf8(p.out, c)
+
+                emit(p, "\"")
+            Vec(items) ->
+                emit(p, "#(")
+
+                for i in 0..<items.len()
+                    if i > 0 then emit(p, " ")
+                    self.print_into(p, items[i])
+
+                emit(p, ")")
+            Bytes(b) ->
+                emit(p, "#u8(")
+
+                for i in 0..<b.len()
+                    if i > 0 then emit(p, " ")
+                    emit(p, s"${b[i]}")
+
+                emit(p, ")")
+            Big(n) -> emit(p, self.num_text(NBig(n), 10))
+            Rat(r) -> emit(p, self.num_text(NRat(r), 10))
+            Closure(lam, _) ->
+                if lam.name == NONE then emit(p, "#<procedure>") else emit(p, s"#<procedure ${self.sym_name(lam.name)}>")
+            CaseLam(_) -> emit(p, "#<procedure>")
+            RecProc(_, _, _) -> emit(p, "#<procedure>")
+            Cont(_, _, _, _) -> emit(p, "#<continuation>")
+            Param(_, _) -> emit(p, "#<parameter>")
+            Env(_, _) -> emit(p, "#<environment>")
+            Values(items) ->
+                for i in 0..<items.len()
+                    if i > 0 then emit(p, " ")
+                    self.print_into(p, items[i])
+            Error(_, msg, irr) ->
+                emit(p, "#<error ")
+                self.print_into(p, msg)
+
+                var x = irr
+
+                while is_pair(x)
+                    emit(p, " ")
+                    self.print_into(p, self.car(x))
+                    x = self.cdr(x)
+
+                emit(p, ">")
+            Promise(_, _) -> emit(p, "#<promise>")
+            RecType(name, _) ->
+                emit(p, "#<record-type ")
+                self.print_into(p, name)
+                emit(p, ">")
+            Record(rtd, fields) ->
+                emit(p, "#<")
+
+                self.heap.obj(rtd) match
+                    RecType(name, _) -> self.print_into(p, name)
+                    else ()
+
+                for f in fields
+                    emit(p, " ")
+                    self.print_into(p, f)
+
+                emit(p, ">")
+            InPort(_, _, _) -> emit(p, "#<input-port>")
+            OutPort(_, _, _, _) -> emit(p, "#<output-port>")
+            Free(_) -> emit(p, "#<free>")
+    end print_obj
+end Interp
+
+private emit(p: *Printer, s: string) = p.out.extend(s.bytes)
+
+private hex_text(c: u32) -> string = f"${c}%X"
+
+// Whether a symbol must be written between bars to read back as itself.
+private symbol_needs_bars(name: string) -> bool
+    val b = name.bytes
+
+    if b.len == 0 then return true
+
+    for c in b
+        if c <= 32 || c == u8('(') || c == u8(')') || c == u8('"') || c == u8(';') || c == u8('|') || c == u8('\'') || c == u8('[') || c == u8(']') then return true
+
+    if b[0] == u8('#') then return true
+    if name == "." then return true
+
+    // Something that would read as a number.
+    if b[0] >= u8('0') && b[0] <= u8('9') then return true
+    if (b[0] == u8('+') || b[0] == u8('-') || b[0] == u8('.')) && b.len > 1 && b[1] >= u8('0') && b[1] <= u8('9') then return true
+
+    false

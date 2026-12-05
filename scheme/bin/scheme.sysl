@@ -1,0 +1,93 @@
+// `scheme prog.scm [arg ...]` runs a program; `scheme` alone reads, evaluates and prints at a prompt.
+// An error nothing handled ends a program with status 1 and its report on stderr; at the prompt it is
+// reported and the session goes on. `(exit n)` ends either with status n.
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.read_bytes
+import sysl.io.{console_lines, stdin}
+import sysl.text.from_utf8_lossy
+import sh.sysl.scheme.{Interp, Value, code_points, new_interp, reader_of, utf8_of}
+
+private fail(message: string) -> never
+    eprints(s"scheme: $message\n")
+    exit(1)
+
+main(args: []string)
+    var it = new_interp(true)
+
+    for a in args do it.argv.push(a)
+
+    if args.len >= 2
+        val bytes = read_bytes(args[1]) match
+            Ok(b) -> b
+            Err(e) -> fail(s"cannot read '${args[1]}': $e")
+        val r = it.run_text(from_utf8_lossy(bytes))
+
+        it.flush_console()
+
+        it.exit_code match
+            Some(code) -> exit(code)
+            None -> ()
+
+        r match
+            Ok(_) -> exit(0)
+            Err(e) ->
+                eprints(s"$e\n")
+                exit(1)
+
+    repl(&it)
+
+// The prompt: a line at a time, a datum evaluated as soon as it is complete.
+private repl(it: *Interp)
+    var input = stdin()
+    var lines = console_lines(&input)
+    var pending = ""
+
+    loop
+        prints(if pending == "" then "> " else "  ")
+        flush()
+
+        val line = lines.getline() match
+            Some(l) -> l
+            None ->
+                prints("\n")
+                return
+
+        pending = s"$pending$line\n"
+
+        var r = reader_of(code_points(pending.bytes))
+        var consumed: usize = 0
+        var incomplete = false
+
+        loop
+            it.read_datum(&r) match
+                Ok(Some(d)) ->
+                    consumed = r.pos
+
+                    it.eval_datum(d) match
+                        Ok(v) ->
+                            it.flush_console()
+
+                            if v != Value.Unspec
+                                prints(it.show(v, true))
+                                prints("\n")
+                        Err(e) ->
+                            it.flush_console()
+                            eprints(s"$e\n")
+
+                    it.exit_code match
+                        Some(code) -> exit(code)
+                        None -> ()
+                Ok(None) ->
+                    consumed = r.pos
+                    break
+                Err(e) ->
+                    if e.contains("not closed") || e.contains("end of input")
+                        incomplete = true
+                    else
+                        eprints(s"read error: $e\n")
+                        consumed = r.cs.len()
+                    break
+
+        pending = if incomplete then utf8_of(r.cs.view()[consumed..]) else ""
+end repl

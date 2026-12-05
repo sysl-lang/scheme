@@ -1,0 +1,95 @@
+module sh.sysl.scheme
+
+// A ready interpreter, and what its callers run through it: a whole text as a program, one datum at
+// a time for a REPL, and the report of an error nothing handled.
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.from_utf8_lossy
+
+private val PRELUDE = embed("prelude.scm")
+
+// An interpreter with every primitive and the prelude defined. With `live`, console output goes to
+// stdout as it is written; without, it is kept for `take_console`.
+new_interp(live: bool) -> Interp
+    var it = Interp(
+        heap = new_heap(), syms = buf(), sym_ids = map(), cells = buf(), cell_names = buf(), cell_of = map(),
+        prims = buf(), prim_ids = map(), macros = map(), specials = map(), consts = buf(),
+        frames = buf(), vals = buf(), node = NConst(Unspec), env = NONE, acc = Unspec, returning = false,
+        winders = Nil, handlers = Nil, console = Unspec, cur_out = Unspec, cur_in = Unspec, cur_err = Unspec,
+        live = live, console_in = Unspec, stdin_read = false, argv = buf(), exit_code = None, gensyms = 0, depth = 0)
+
+    for i in 0..<SPECIAL_NAMES.len do it.specials.put(it.sym(SPECIAL_NAMES[i]), u32(i))
+
+    // The control primitives first, so that their ids are the machine's `C_` constants.
+    for name in CONTROL_NAMES do it.reg(name, 0, -1, (it, a) -> Ok(Unspec))
+
+    it.register_core()
+    it.register_numbers()
+    it.register_text()
+    it.register_io()
+
+    it.console = it.heap.alloc(OutPort(buf(), true, true, ""))
+    it.console_in = it.heap.alloc(InPort(buf(), 0, true))
+    it.cur_out = it.heap.alloc(Param(it.console, Absent))
+    it.cur_err = it.heap.alloc(Param(it.console, Absent))
+    it.cur_in = it.heap.alloc(Param(it.console_in, Absent))
+    it.define_global("current-output-port", it.cur_out)
+    it.define_global("current-error-port", it.cur_err)
+    it.define_global("current-input-port", it.cur_in)
+
+    it.run_text(from_utf8_lossy(PRELUDE)) match
+        Ok(_) -> ()
+        Err(e) -> panic(s"the prelude failed: $e")
+
+    it
+end new_interp
+
+impl Interp
+    // Runs the program `src`; answers the value of its last form, or the report of the error that
+    // ended it.
+    run_text(*self, src: string) -> Result[Value, string]
+        var r = reader_of(code_points(src.bytes))
+        var forms: Buf[Value] = buf()
+
+        loop
+            self.read_datum(&r) match
+                Ok(Some(d)) -> forms.push(d)
+                Ok(None) -> break
+                Err(e) -> return Err(s"read error: $e")
+
+        val l = self.list_of(forms.view())
+
+        self.execute_forms(l) match
+            Ok(v) -> Ok(v)
+            Err(obj) -> Err(self.error_report(obj))
+
+    // Evaluates one datum at the top level.
+    eval_datum(*self, d: Value) -> Result[Value, string]
+        val node = self.compile_top(d) match
+            Ok(n) -> n
+            Err(e) -> return Err(s"error: $e")
+
+        self.execute(node) match
+            Ok(v) -> Ok(v)
+            Err(obj) -> Err(self.error_report(obj))
+
+    // How an error nothing handled is reported: `error: message irritant ...`.
+    error_report(*self, obj: Value) -> string
+        self.error_parts(obj) match
+            Some((_, msg, irr)) ->
+                var out: Buf[u8] = buf()
+
+                out.extend("error: ".bytes)
+                self.print_value(msg, out, false)
+
+                var x = irr
+
+                while is_pair(x)
+                    out.push(u8(' '))
+                    self.print_value(self.car(x), out, true)
+                    x = self.cdr(x)
+
+                string_of_bytes(out)
+            None -> s"error: uncaught exception: ${self.show(obj, true)}"
+end Interp

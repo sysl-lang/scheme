@@ -1,0 +1,243 @@
+module sh.sysl.scheme
+
+// The number primitives (R7RS § 6.2.6), over the tower of `num.sysl`.
+
+import sysl.buf.{Buf, buf}
+
+impl Interp
+    want_num(*self, v: Value, who: string) -> Result[Num, Value]
+        self.num(v) match
+            Some(n) -> Ok(n)
+            None -> Err(self.bad(who, "a number", v))
+
+    // `a op b` with the error `who` raises for an exact division by zero.
+    private op(*self, op: u8, a: Num, b: Num, who: string) -> Result[Value, Value]
+        self.arith(op, a, b) match
+            Some(v) -> Ok(v)
+            None -> Err(self.error_obj(s"$who: division by zero", []))
+
+    // `=` `<` `>` `<=` `>=` over all of `a`, by which signs of the comparison pass.
+    private compare_all(*self, a: []const Value, who: string, lt: bool, eq: bool, gt: bool) -> Result[Value, Value]
+        var result = true
+
+        for i in 0..<a.len
+            val y = self.want_num(a[i], who)?
+
+            if i == 0 then continue
+
+            val x = self.want_num(a[i - 1], who)?
+
+            self.num_cmp(x, y) match
+                Some(c) -> if !((c < 0 && lt) || (c == 0 && eq) || (c > 0 && gt)) then result = false
+                None -> result = false
+
+        Ok(Bool(result))
+
+    private fold(*self, a: []const Value, op: u8, unit: long, who: string) -> Result[Value, Value]
+        if a.len == 0 then return Ok(Fix(unit))
+
+        var acc = a[0]
+
+        self.want_num(acc, who)?
+
+        for i in 1..<a.len
+            val x = self.want_num(acc, who)?
+            val y = self.want_num(a[i], who)?
+
+            acc = self.op(op, x, y, who)?
+
+        Ok(acc)
+
+    private extreme(*self, a: []const Value, want: int, who: string) -> Result[Value, Value]
+        var best = self.want_num(a[0], who)?
+        var inexact = !self.num_is_exact(best)
+
+        for i in 1..<a.len
+            val x = self.want_num(a[i], who)?
+
+            if !self.num_is_exact(x) then inexact = true
+
+            self.num_cmp(x, best) match
+                Some(c) -> if c == want then best = x
+                None -> best = NFlo(f64.nan())
+
+        Ok(if inexact then Flo(flo_of(best)) else self.num_value(best))
+
+    private flo_fn(*self, a: []const Value, who: string, f: f64 -> f64) -> Result[Value, Value]
+        val x = self.want_num(a[0], who)?
+
+        Ok(Flo(f(flo_of(x))))
+
+    register_numbers(*self)
+        self.reg("number?", 1, 1, (it, a) -> Ok(Bool(it.is_number(a[0]))))
+        self.reg("complex?", 1, 1, (it, a) -> Ok(Bool(it.is_number(a[0]))))
+        self.reg("real?", 1, 1, (it, a) -> Ok(Bool(it.is_number(a[0]))))
+        self.reg("rational?", 1, 1, (it, a) -> Ok(Bool(it.num(a[0]) match
+            Some(NFlo(x)) -> x.is_finite()
+            Some(_) -> true
+            None -> false)))
+        self.reg("integer?", 1, 1, (it, a) -> Ok(Bool(it.num(a[0]).map(n -> it.num_is_integer(n)).unwrap_or(false))))
+        self.reg("exact?", 1, 1, (it, a) -> Ok(Bool(it.num_is_exact(it.want_num(a[0], "exact?")?))))
+        self.reg("inexact?", 1, 1, (it, a) -> Ok(Bool(!it.num_is_exact(it.want_num(a[0], "inexact?")?))))
+        self.reg("exact-integer?", 1, 1, (it, a) -> Ok(Bool(it.num(a[0]) match
+            Some(NFix(_)) | Some(NBig(_)) -> true
+            else false)))
+        self.reg("exact-rational?", 1, 1, (it, a) -> Ok(Bool(it.num(a[0]).map(n -> it.num_is_exact(n)).unwrap_or(false))))
+        self.reg("nan?", 1, 1, (it, a) -> Ok(Bool(flo_of(it.want_num(a[0], "nan?")?).is_nan())))
+        self.reg("infinite?", 1, 1, (it, a) -> Ok(Bool(it.want_num(a[0], "infinite?")? match
+            NFlo(x) -> !x.is_nan() && !x.is_finite()
+            else false)))
+        self.reg("finite?", 1, 1, (it, a) -> Ok(Bool(it.want_num(a[0], "finite?")? match
+            NFlo(x) -> x.is_finite()
+            else true)))
+
+        self.reg("=", 1, -1, (it, a) -> it.compare_all(a, "=", false, true, false))
+        self.reg("<", 1, -1, (it, a) -> it.compare_all(a, "<", true, false, false))
+        self.reg(">", 1, -1, (it, a) -> it.compare_all(a, ">", false, false, true))
+        self.reg("<=", 1, -1, (it, a) -> it.compare_all(a, "<=", true, true, false))
+        self.reg(">=", 1, -1, (it, a) -> it.compare_all(a, ">=", false, true, true))
+        self.reg("zero?", 1, 1, (it, a) ->
+            val n = it.want_num(a[0], "zero?")?
+
+            Ok(Bool(it.num_sign(n) == 0 && !flo_of(n).is_nan())))
+        self.reg("positive?", 1, 1, (it, a) -> Ok(Bool(it.num_sign(it.want_num(a[0], "positive?")?) > 0)))
+        self.reg("negative?", 1, 1, (it, a) -> Ok(Bool(it.num_sign(it.want_num(a[0], "negative?")?) < 0)))
+        self.reg("odd?", 1, 1, (it, a) ->
+            val n = it.want_num(a[0], "odd?")?
+            val qr = it.int_div(n, NFix(2), 1) match
+                Ok(qr) -> qr
+                Err(e) -> return Err(it.error_obj(s"odd?: $e", [a[0]]))
+
+            Ok(Bool(it.num(qr.1).map(r -> it.num_sign(r) != 0).unwrap_or(false))))
+        self.reg("even?", 1, 1, (it, a) ->
+            val n = it.want_num(a[0], "even?")?
+            val qr = it.int_div(n, NFix(2), 1) match
+                Ok(qr) -> qr
+                Err(e) -> return Err(it.error_obj(s"even?: $e", [a[0]]))
+
+            Ok(Bool(it.num(qr.1).map(r -> it.num_sign(r) == 0).unwrap_or(false))))
+        self.reg("max", 1, -1, (it, a) -> it.extreme(a, 1, "max"))
+        self.reg("min", 1, -1, (it, a) -> it.extreme(a, -1, "min"))
+
+        self.reg("+", 0, -1, (it, a) -> it.fold(a, OP_ADD, 0, "+"))
+        self.reg("*", 0, -1, (it, a) -> it.fold(a, OP_MUL, 1, "*"))
+        self.reg("-", 1, -1, (it, a) ->
+            if a.len == 1 then return Ok(it.num_negate(it.want_num(a[0], "-")?))
+            it.fold(a, OP_SUB, 0, "-"))
+        self.reg("/", 1, -1, (it, a) ->
+            if a.len == 1 then return it.op(OP_DIV, NFix(1), it.want_num(a[0], "/")?, "/")
+            it.fold(a, OP_DIV, 1, "/"))
+        self.reg("abs", 1, 1, (it, a) ->
+            val n = it.want_num(a[0], "abs")?
+
+            Ok(if it.num_sign(n) < 0 then it.num_negate(n) else a[0]))
+
+        for (name, mode, part) in [("quotient", 0, 0), ("remainder", 0, 1), ("modulo", 1, 1), ("truncate-quotient", 0, 0),
+                ("truncate-remainder", 0, 1), ("floor-quotient", 1, 0), ("floor-remainder", 1, 1), ("floor/", 1, 2), ("truncate/", 0, 2)]
+            self.reg(name, 2, 2, (it, a) ->
+                val x = it.want_num(a[0], name)?
+                val y = it.want_num(a[1], name)?
+                val qr = it.int_div(x, y, mode) match
+                    Ok(qr) -> qr
+                    Err(e) -> return Err(it.error_obj(s"$name: $e", [a[0], a[1]]))
+
+                if part == 0 then return Ok(qr.0)
+                if part == 1 then return Ok(qr.1)
+
+                var items: Buf[Value] = buf()
+
+                items.push(qr.0)
+                items.push(qr.1)
+                Ok(it.heap.alloc(Values(items))))
+
+        self.reg("gcd", 0, -1, (it, a) ->
+            var acc = NFix(0)
+
+            for x in a
+                val n = it.want_num(x, "gcd")?
+
+                acc = it.num(it.num_gcd(acc, n)).unwrap_or(NFix(0))
+
+            Ok(it.num_value(acc)))
+        self.reg("lcm", 0, -1, (it, a) ->
+            var acc = NFix(1)
+
+            for x in a
+                val n = it.want_num(x, "lcm")?
+
+                if it.num_sign(n) == 0 then return Ok(if it.num_is_exact(n) then Fix(0) else Flo(0.0))
+
+                val g = it.num(it.num_gcd(acc, n)).unwrap_or(NFix(1))
+                val prod = it.op(OP_MUL, acc, n, "lcm")?
+                val q = it.op(OP_DIV, it.num(prod).unwrap_or(NFix(0)), g, "lcm")?
+                val qn = it.num(q).unwrap_or(NFix(0))
+
+                acc = if it.num_sign(qn) < 0 then it.num(it.num_negate(qn)).unwrap_or(NFix(0)) else qn
+
+            Ok(it.num_value(acc)))
+        self.reg("numerator", 1, 1, (it, a) -> Ok(it.num_numerator(it.want_num(a[0], "numerator")?)))
+        self.reg("denominator", 1, 1, (it, a) -> Ok(it.num_denominator(it.want_num(a[0], "denominator")?)))
+        self.reg("floor", 1, 1, (it, a) -> Ok(it.num_round(it.want_num(a[0], "floor")?, 0)))
+        self.reg("ceiling", 1, 1, (it, a) -> Ok(it.num_round(it.want_num(a[0], "ceiling")?, 1)))
+        self.reg("truncate", 1, 1, (it, a) -> Ok(it.num_round(it.want_num(a[0], "truncate")?, 2)))
+        self.reg("round", 1, 1, (it, a) -> Ok(it.num_round(it.want_num(a[0], "round")?, 3)))
+
+        self.reg("exp", 1, 1, (it, a) -> it.flo_fn(a, "exp", x -> x.exp()))
+        self.reg("log", 1, 2, (it, a) ->
+            val x = flo_of(it.want_num(a[0], "log")?)
+
+            if a.len == 2 then return Ok(Flo(x.ln() / flo_of(it.want_num(a[1], "log")?).ln()))
+
+            Ok(Flo(x.ln())))
+        self.reg("sin", 1, 1, (it, a) -> it.flo_fn(a, "sin", x -> x.sin()))
+        self.reg("cos", 1, 1, (it, a) -> it.flo_fn(a, "cos", x -> x.cos()))
+        self.reg("tan", 1, 1, (it, a) -> it.flo_fn(a, "tan", x -> x.tan()))
+        self.reg("asin", 1, 1, (it, a) -> it.flo_fn(a, "asin", x -> x.asin()))
+        self.reg("acos", 1, 1, (it, a) -> it.flo_fn(a, "acos", x -> x.acos()))
+        self.reg("atan", 1, 2, (it, a) ->
+            val y = flo_of(it.want_num(a[0], "atan")?)
+
+            if a.len == 2 then return Ok(Flo(y.atan2(flo_of(it.want_num(a[1], "atan")?))))
+            Ok(Flo(y.atan())))
+        self.reg("square", 1, 1, (it, a) ->
+            val x = it.want_num(a[0], "square")?
+
+            it.op(OP_MUL, x, x, "square"))
+        self.reg("sqrt", 1, 1, (it, a) -> Ok(it.num_sqrt(it.want_num(a[0], "sqrt")?)))
+        self.reg("exact-integer-sqrt", 1, 1, (it, a) ->
+            val r = it.exact_isqrt(it.want_num(a[0], "exact-integer-sqrt")?) match
+                Some(r) -> r
+                None -> return Err(it.bad("exact-integer-sqrt", "an exact non-negative integer", a[0]))
+            var items: Buf[Value] = buf()
+
+            items.push(r.0)
+            items.push(r.1)
+            Ok(it.heap.alloc(Values(items))))
+        self.reg("expt", 2, 2, (it, a) -> Ok(it.num_expt(it.want_num(a[0], "expt")?, it.want_num(a[1], "expt")?)))
+        self.reg("exact", 1, 1, (it, a) -> it.exact_prim(a[0], "exact"))
+        self.reg("inexact->exact", 1, 1, (it, a) -> it.exact_prim(a[0], "inexact->exact"))
+        self.reg("inexact", 1, 1, (it, a) -> Ok(Flo(flo_of(it.want_num(a[0], "inexact")?))))
+        self.reg("exact->inexact", 1, 1, (it, a) -> Ok(Flo(flo_of(it.want_num(a[0], "exact->inexact")?))))
+        self.reg("number->string", 1, 2, (it, a) ->
+            val n = it.want_num(a[0], "number->string")?
+            val radix = if a.len > 1 then int(it.want_fix(a[1], "number->string")?) else 10
+
+            if radix != 2 && radix != 8 && radix != 10 && radix != 16 then return Err(it.bad("number->string", "a radix of 2, 8, 10 or 16", a[1]))
+
+            Ok(it.make_str(it.num_text(n, radix))))
+        self.reg("string->number", 1, 2, (it, a) ->
+            val t = it.str_text(a[0]) match
+                Some(t) -> t
+                None -> return Err(it.bad("string->number", "a string", a[0]))
+            val radix = if a.len > 1 then int(it.want_fix(a[1], "string->number")?) else 10
+
+            Ok(it.parse_number(t, radix).unwrap_or(Bool(false))))
+    end register_numbers
+
+    private exact_prim(*self, v: Value, who: string) -> Result[Value, Value]
+        val n = self.want_num(v, who)?
+
+        self.to_exact(n) match
+            Some(x) -> Ok(x)
+            None -> Err(self.bad(who, "a finite number", v))
+end Interp

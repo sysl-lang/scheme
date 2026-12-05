@@ -1,0 +1,327 @@
+module sh.sysl.scheme
+
+// Ports and the rest of the system interface (R7RS §§ 6.13–6.14): textual ports over strings, files
+// and the console; `read`, `write` and their kin; files, the clock, the environment.
+//
+// An output port collects bytes. The console's are handed to the process's stdout as they are
+// written when the interpreter is `live` (the command), and kept for the caller otherwise (the tests);
+// a file's are written to the file when the port is closed or flushed. An input port holds the code
+// points of its whole text and a position; the console's text is stdin, read at its first use.
+
+import sysl.buf.{Buf, buf}
+import sysl.env as envvars
+import sysl.fs.{exists, read_bytes, remove_file, write_bytes}
+import sysl.io.{read_all, stdin}
+import sysl.time.{monotonic, now}
+
+impl Interp
+    // The value of a parameter object.
+    param_value(self, p: Value) -> Value = p match
+        Ref(h) -> self.heap.obj(h) match
+            Param(v, _) -> v
+            else p
+        else p
+
+    // The output port an optional argument at `a[i]` names, or the current one.
+    private out_port(*self, a: []const Value, i: usize, who: string) -> Result[u32, Value]
+        val p = if a.len > i then a[i] else self.param_value(self.cur_out)
+
+        p match
+            Ref(h) -> self.heap.obj(h) match
+                OutPort(_, _, open, _) -> if open then Ok(h) else Err(self.error_obj(s"$who: the port is closed", [p]))
+                else Err(self.bad(who, "an output port", p))
+            else Err(self.bad(who, "an output port", p))
+
+    private in_port(*self, a: []const Value, i: usize, who: string) -> Result[u32, Value]
+        val p = if a.len > i then a[i] else self.param_value(self.cur_in)
+        val h = p match
+            Ref(h) -> h
+            else return Err(self.bad(who, "an input port", p))
+
+        self.heap.obj(h) match
+            InPort(_, _, open) -> if !open then return Err(self.error_obj(s"$who: the port is closed", [p]))
+            _ -> return Err(self.bad(who, "an input port", p))
+
+        // The console's text is stdin, read once, at its first use.
+        if p == self.console_in && !self.stdin_read
+            self.stdin_read = true
+
+            var r = stdin()
+            val bytes = read_all(&r)
+
+            self.heap.set_obj(h, InPort(code_points(bytes.view()), 0, true))
+
+        Ok(h)
+
+    // Appends `bytes` to the output port `h`.
+    port_write(*self, h: u32, bytes: []const u8)
+        self.heap.obj(h) match
+            OutPort(b, console, _, _) ->
+                b.extend(bytes)
+
+                if console && self.live then self.flush_console()
+            _ -> ()
+
+    // Hands what the console has collected to stdout, when live.
+    flush_console(*self)
+        if !self.live then return
+
+        self.console match
+            Ref(h) ->
+                self.heap.obj(h) match
+                    OutPort(b, _, _, _) ->
+                        if !b.is_empty()
+                            putbytes(b.view())
+                            b.clear()
+                            flush()
+                    else ()
+            else ()
+
+    // What the console has collected since it was last taken, as text.
+    take_console(*self) -> string
+        self.console match
+            Ref(h) ->
+                self.heap.obj(h) match
+                    OutPort(b, _, _, _) ->
+                        val t = string_of_bytes(b)
+
+                        b.clear()
+                        t
+                    else ""
+            else ""
+
+    private write_prim(*self, a: []const Value, who: string, write: bool) -> Result[Value, Value]
+        val h = self.out_port(a, 1, who)?
+        var b: Buf[u8] = buf()
+
+        self.print_value(a[0], b, write)
+        self.port_write(h, b.view())
+        Ok(Unspec)
+
+    // The next code point of the input port `h`, consumed if `take`.
+    private next_char(*self, h: u32, take: bool) -> Value
+        self.heap.obj(h) match
+            InPort(cs, pos, open) ->
+                if pos >= cs.len() then return Eof
+                if take then self.heap.set_obj(h, InPort(cs, pos + 1, open))
+                Chr(cs[pos])
+            else Eof
+
+    private close(*self, v: Value, input: bool, output: bool) -> Result[Value, Value]
+        val h = v match
+            Ref(h) -> h
+            else return Err(self.bad("close-port", "a port", v))
+
+        self.heap.obj(h) match
+            InPort(cs, pos, _) -> if input then self.heap.set_obj(h, InPort(cs, pos, false))
+            OutPort(b, console, open, path) ->
+                if output && open
+                    if path != ""
+                        write_bytes(path, b.view()) match
+                            Ok(_) -> ()
+                            Err(e) -> return Err(self.error_kind(EK_FILE, s"cannot write '$path': $e", []))
+
+                    if !console then self.heap.set_obj(h, OutPort(b, console, false, path))
+            _ -> return Err(self.bad("close-port", "a port", v))
+
+        Ok(Unspec)
+
+    register_io(*self)
+        self.reg("write", 1, 2, (it, a) -> it.write_prim(a, "write", true))
+        self.reg("write-shared", 1, 2, (it, a) -> it.write_prim(a, "write-shared", true))
+        self.reg("write-simple", 1, 2, (it, a) -> it.write_prim(a, "write-simple", true))
+        self.reg("display", 1, 2, (it, a) -> it.write_prim(a, "display", false))
+        self.reg("newline", 0, 1, (it, a) ->
+            val h = it.out_port(a, 0, "newline")?
+
+            it.port_write(h, "\n".bytes)
+            Ok(Unspec))
+        self.reg("write-char", 1, 2, (it, a) ->
+            val c = it.want_char(a[0], "write-char")?
+            val h = it.out_port(a, 1, "write-char")?
+            var b: Buf[u8] = buf()
+
+            push_utf8(b, c)
+            it.port_write(h, b.view())
+            Ok(Unspec))
+        self.reg("write-string", 1, 4, (it, a) ->
+            val cs = it.want_str(a[0], "write-string")?
+            val h = it.out_port(a, 1, "write-string")?
+            val (s, e) = it.range(a, 2, cs.len(), "write-string")?
+            var b: Buf[u8] = buf()
+
+            for i in s..<e do push_utf8(b, cs[i])
+            it.port_write(h, b.view())
+            Ok(Unspec))
+        self.reg("flush-output-port", 0, 1, (it, a) ->
+            val h = it.out_port(a, 0, "flush-output-port")?
+
+            it.heap.obj(h) match
+                OutPort(b, console, _, path) ->
+                    if console
+                        it.flush_console()
+                    elif path != ""
+                        write_bytes(path, b.view()) match
+                            Ok(_) -> ()
+                            Err(e) -> return Err(it.error_kind(EK_FILE, s"cannot write '$path': $e", []))
+                else ()
+
+            Ok(Unspec))
+
+        self.reg("read-char", 0, 1, (it, a) -> Ok(it.next_char(it.in_port(a, 0, "read-char")?, true)))
+        self.reg("peek-char", 0, 1, (it, a) -> Ok(it.next_char(it.in_port(a, 0, "peek-char")?, false)))
+        self.reg("char-ready?", 0, 1, (it, a) ->
+            it.in_port(a, 0, "char-ready?")?
+            Ok(Bool(true)))
+        self.reg("read-line", 0, 1, (it, a) ->
+            val h = it.in_port(a, 0, "read-line")?
+
+            if it.next_char(h, false) == Eof then return Ok(Eof)
+
+            var cs: Buf[u32] = buf()
+
+            loop
+                it.next_char(h, true) match
+                    Chr(c) ->
+                        if c == 10 then break
+                        cs.push(c)
+                    else break
+
+            if !cs.is_empty() && cs[cs.len() - 1] == 13 then cs.pop()
+            Ok(it.make_str_cs(cs)))
+        self.reg("read-string", 1, 2, (it, a) ->
+            val k = it.want_index(a[0], "read-string")?
+            val h = it.in_port(a, 1, "read-string")?
+
+            if k > 0 && it.next_char(h, false) == Eof then return Ok(Eof)
+
+            var cs: Buf[u32] = buf()
+
+            while cs.len() < k
+                it.next_char(h, true) match
+                    Chr(c) -> cs.push(c)
+                    else break
+
+            Ok(it.make_str_cs(cs)))
+        self.reg("read", 0, 1, (it, a) ->
+            val h = it.in_port(a, 0, "read")?
+            val (cs, pos, open) = it.heap.obj(h) match
+                InPort(cs, pos, open) -> (cs, pos, open)
+                else return Ok(Eof)
+            var r = reader_of(cs)
+
+            r.pos = pos
+
+            val d = it.read_datum(&r) match
+                Ok(d) -> d
+                Err(msg) -> return Err(it.error_kind(EK_READ, s"read: $msg", []))
+
+            it.heap.set_obj(h, InPort(cs, r.pos, open))
+            Ok(d.unwrap_or(Eof)))
+
+        self.reg("eof-object", 0, 0, (it, a) -> Ok(Eof))
+        self.reg("eof-object?", 1, 1, (it, a) -> Ok(Bool(a[0] == Eof)))
+        self.reg("open-input-string", 1, 1, (it, a) ->
+            var cs: Buf[u32] = buf()
+
+            cs.extend(it.want_str(a[0], "open-input-string")?.view())
+            Ok(it.heap.alloc(InPort(cs, 0, true))))
+        self.reg("open-output-string", 0, 0, (it, a) -> Ok(it.heap.alloc(OutPort(buf(), false, true, ""))))
+        self.reg("get-output-string", 1, 1, (it, a) -> a[0] match
+            Ref(h) -> it.heap.obj(h) match
+                OutPort(b, _, _, _) -> Ok(it.make_str_cs(code_points(b.view())))
+                else Err(it.bad("get-output-string", "a string output port", a[0]))
+            else Err(it.bad("get-output-string", "a string output port", a[0])))
+        self.reg("open-input-file", 1, 1, (it, a) ->
+            val path = it.str_text(a[0]) match
+                Some(p) -> p
+                None -> return Err(it.bad("open-input-file", "a file name", a[0]))
+            val bytes = read_bytes(path) match
+                Ok(b) -> b
+                Err(e) -> return Err(it.error_kind(EK_FILE, s"cannot open '$path': $e", [a[0]]))
+
+            Ok(it.heap.alloc(InPort(code_points(bytes), 0, true))))
+        self.reg("open-output-file", 1, 1, (it, a) ->
+            val path = it.str_text(a[0]) match
+                Some(p) -> p
+                None -> return Err(it.bad("open-output-file", "a file name", a[0]))
+
+            write_bytes(path, []) match
+                Ok(_) -> ()
+                Err(e) -> return Err(it.error_kind(EK_FILE, s"cannot open '$path': $e", [a[0]]))
+
+            Ok(it.heap.alloc(OutPort(buf(), false, true, path))))
+        self.reg("close-port", 1, 1, (it, a) -> it.close(a[0], true, true))
+        self.reg("close-input-port", 1, 1, (it, a) -> it.close(a[0], true, false))
+        self.reg("close-output-port", 1, 1, (it, a) -> it.close(a[0], false, true))
+        self.reg("input-port?", 1, 1, (it, a) -> Ok(Bool(it.port_kind(a[0]) == 1)))
+        self.reg("output-port?", 1, 1, (it, a) -> Ok(Bool(it.port_kind(a[0]) == 2)))
+        self.reg("port?", 1, 1, (it, a) -> Ok(Bool(it.port_kind(a[0]) != 0)))
+        self.reg("textual-port?", 1, 1, (it, a) -> Ok(Bool(it.port_kind(a[0]) != 0)))
+        self.reg("binary-port?", 1, 1, (it, a) -> Ok(Bool(false)))
+        self.reg("input-port-open?", 1, 1, (it, a) -> Ok(Bool(a[0] match
+            Ref(h) -> it.heap.obj(h) match
+                InPort(_, _, open) -> open
+                else false
+            else false)))
+        self.reg("output-port-open?", 1, 1, (it, a) -> Ok(Bool(a[0] match
+            Ref(h) -> it.heap.obj(h) match
+                OutPort(_, _, open, _) -> open
+                else false
+            else false)))
+
+        self.reg("file-exists?", 1, 1, (it, a) ->
+            val path = it.str_text(a[0]) match
+                Some(p) -> p
+                None -> return Err(it.bad("file-exists?", "a file name", a[0]))
+
+            Ok(Bool(exists(path))))
+        self.reg("delete-file", 1, 1, (it, a) ->
+            val path = it.str_text(a[0]) match
+                Some(p) -> p
+                None -> return Err(it.bad("delete-file", "a file name", a[0]))
+
+            remove_file(path) match
+                Ok(_) -> Ok(Unspec)
+                Err(e) -> Err(it.error_kind(EK_FILE, s"cannot delete '$path': $e", [a[0]])))
+        self.reg("command-line", 0, 0, (it, a) ->
+            var items: Buf[Value] = buf()
+
+            for s in it.argv do items.push(it.make_str(s))
+            Ok(it.list_of(items.view())))
+        self.reg("get-environment-variable", 1, 1, (it, a) ->
+            val name = it.str_text(a[0]) match
+                Some(p) -> p
+                None -> return Err(it.bad("get-environment-variable", "a string", a[0]))
+
+            envvars.get(name) match
+                Some(v) -> Ok(it.make_str(v))
+                None -> Ok(Bool(false)))
+        self.reg("get-environment-variables", 0, 0, (it, a) ->
+            var items: Buf[Value] = buf()
+
+            for (k, v) in envvars.vars()
+                val ks = it.make_str(k)
+                val vs = it.make_str(v)
+
+                items.push(it.cons(ks, vs))
+
+            Ok(it.list_of(items.view())))
+        self.reg("current-second", 0, 0, (it, a) -> Ok(Flo(f64(now().us) / 1_000_000.0)))
+        self.reg("current-jiffy", 0, 0, (it, a) -> Ok(Fix(monotonic().us)))
+        self.reg("jiffies-per-second", 0, 0, (it, a) -> Ok(Fix(1_000_000)))
+        self.reg("features", 0, 0, (it, a) ->
+            var items: Buf[Value] = buf()
+
+            for f in ["r7rs", "exact-closed", "exact-rational", "ratios", "full-unicode", "sysl", "scheme"] do items.push(it.intern(f))
+            Ok(it.list_of(items.view())))
+    end register_io
+
+    // 1 for an input port, 2 for an output port, 0 for anything else.
+    private port_kind(self, v: Value) -> int = v match
+        Ref(h) -> self.heap.obj(h) match
+            InPort(_, _, _) -> 1
+            OutPort(_, _, _, _) -> 2
+            else 0
+        else 0
+end Interp

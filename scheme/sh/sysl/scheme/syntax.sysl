@@ -1,0 +1,448 @@
+module sh.sysl.scheme
+
+// Scopes, and `syntax-rules` (R7RS § 4.3).
+//
+// **Hygiene is by renaming.** Every symbol a template introduces (one that is not a pattern variable)
+// becomes a fresh *alias*: a symbol of its own that remembers the symbol it renames and the scope the
+// macro was defined in. A binding form in the expansion that binds an alias binds that alias only,
+// so a temporary the macro makes never captures a variable of the user's; and an alias nothing in the
+// expansion binds is looked up as the original symbol *in the macro's defining scope*, so `if` or
+// `loop` in a template means what it meant where the macro was written, whatever the user has bound
+// at the use site. Quoting strips the aliases back to their symbols. Literals (`else`, `=>`) match by
+// `free-identifier=?`: the input and the literal must resolve to the same binding.
+//
+// What is not done: aliases do not carry marks through quasi-syntactic data, so a macro that
+// *constructs* an identifier from a quoted symbol and expects it to be renamed sees the plain symbol;
+// and a top-level `define` of an alias defines the original name (as most renaming expanders do).
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// A compile-time scope: the names a frame binds, by slot, and the macros bound here. A scope with
+// `frame` false (`let-syntax`) binds only macros and has no frame at run time.
+struct Scope
+    names: Buf[u32]
+    macros: Map[u32, &Macro]
+    parent: Option[&Scope]
+    frame: bool
+
+// A `syntax-rules` transformer. **The scope it was defined in is held weakly**: a macro defined in a
+// body lives in that body's scope's table, so a strong edge back would be a cycle sysl's counts never
+// reclaim. Nothing needs the macro once its scope is gone.
+struct Macro
+    literals: Buf[u32]
+    ellipsis: u32
+    rules: Buf[(Value, Value)]
+    env: weak Scope
+    global: bool
+
+// What a name means where it is used.
+enum Bound
+    BLocal(depth: u32, idx: u32)
+    BMacro(m: &Macro)
+    BSpecial(k: u32)
+    BGlobal(sym: u32)
+
+// What a pattern variable matched: one datum, or one match per repetition of an ellipsis.
+enum MB
+    One(v: Value)
+    Many(items: Buf[MB])
+
+new_scope(parent: Option[&Scope], frame: bool) -> &Scope = Scope(buf(), map(), parent, frame)
+
+impl Interp
+    // What `id` means in `scope`.
+    lookup(self, id: u32, scope: Option[&Scope]) -> Bound
+        var s = scope
+        var depth: u32 = 0
+
+        loop
+            val sc = s match
+                Some(sc) -> sc
+                None -> break
+
+            sc.macros.get(id) match
+                Some(m) -> return BMacro(m)
+                None -> ()
+
+            for i in 0..<sc.names.len()
+                if sc.names[i] == id then return BLocal(depth, u32(i))
+
+            if sc.frame then depth += 1
+
+            s = sc.parent
+
+        val info = self.syms[usize(id)]
+
+        if info.alias
+            val target = info.env.get()
+
+            return self.lookup(info.base, target) match
+                BLocal(d, i) -> BLocal(d + frames_between(scope, target), i)
+                else self.lookup(info.base, target)
+
+        self.specials.get(id) match
+            Some(k) -> return BSpecial(k)
+            None -> ()
+
+        self.macros.get(id) match
+            Some(m) -> BMacro(m)
+            None -> BGlobal(id)
+    end lookup
+
+    // Whether `a` in `sa` and `b` in `sb` are the same identifier (`free-identifier=?`).
+    same_binding(self, a: u32, sa: Option[&Scope], b: u32, sb: Option[&Scope]) -> bool
+        val x = self.lookup(a, sa)
+        val y = self.lookup(b, sb)
+
+        x match
+            BGlobal(p) ->
+                y match
+                    BGlobal(q) -> self.strip_sym(p) == self.strip_sym(q)
+                    else false
+            BSpecial(p) ->
+                y match
+                    BSpecial(q) -> p == q
+                    else false
+            BMacro(p) ->
+                y match
+                    BMacro(q) -> p === q
+                    else false
+            BLocal(_, _) ->
+                y match
+                    BLocal(_, _) -> self.strip_sym(a) == self.strip_sym(b)
+                    else false
+
+    // Whether `v` is a symbol meaning the global `name` where it stands (`else`, `=>`, `unquote`).
+    is_keyword(*self, v: Value, name: string, scope: Option[&Scope]) -> bool = v match
+        Sym(id) ->
+            if self.sym_name(id) != name then return false
+
+            self.lookup(id, scope) match
+                BGlobal(_) | BSpecial(_) -> true
+                else false
+        else false
+
+    // ----- syntax-rules -----
+
+    // The transformer `(syntax-rules ...)` describes, defined in `env`.
+    make_macro(*self, spec: Value, env: Option[&Scope]) -> Result[&Macro, string]
+        var rest = self.cdr(spec)
+        var ellipsis = self.sym("...")
+
+        // `(syntax-rules ellipsis (literal ...) rule ...)`
+        self.car(rest) match
+            Sym(id) ->
+                ellipsis = id
+                rest = self.cdr(rest)
+            else ()
+
+        val lits = self.list_items(self.car(rest)) match
+            Some(l) -> l
+            None -> return Err("syntax-rules: the literals are not a list")
+        var literals: Buf[u32] = buf()
+
+        for l in lits
+            l match
+                Sym(id) -> literals.push(id)
+                else return Err("syntax-rules: a literal is not an identifier")
+
+        val rules_list = self.list_items(self.cdr(rest)) match
+            Some(l) -> l
+            None -> return Err("syntax-rules: the rules are not a list")
+        var rules: Buf[(Value, Value)] = buf()
+
+        for r in rules_list
+            val parts = self.list_items(r) match
+                Some(p) -> p
+                None -> return Err("syntax-rules: a rule is not (pattern template)")
+
+            if parts.len() != 2 then return Err("syntax-rules: a rule is not (pattern template)")
+
+            rules.push((parts[0], parts[1]))
+
+        if env.is_none()
+            self.root(spec)
+
+        env match
+            Some(e) -> Ok(Macro(literals, ellipsis, rules, e, false))
+            None -> Ok(Macro(literals, ellipsis, rules, None, true))
+    end make_macro
+
+    // The expansion of `form`, a use of `m` in `scope`.
+    expand(*self, m: &Macro, form: Value, scope: Option[&Scope]) -> Result[Value, string]
+        for rule in m.rules
+            var binds: Map[u32, MB] = map()
+
+            // The keyword's own position is ignored.
+            if self.pmatch(m, self.cdr(rule.0), self.cdr(form), &binds, scope)
+                var renames: Map[u32, u32] = map()
+
+                return self.instantiate(m, rule.1, &binds, &renames, true)
+
+        Err(s"no syntax-rules pattern matches ${self.show(self.strip(form), true)}")
+
+    private is_ellipsis(self, m: &Macro, v: Value) -> bool = v match
+        Sym(id) -> id == m.ellipsis || self.strip_sym(id) == self.strip_sym(m.ellipsis)
+        else false
+
+    private is_literal(self, m: &Macro, id: u32) -> bool
+        for l in m.literals
+            if l == id then return true
+
+        false
+
+    private pmatch(*self, m: &Macro, p: Value, f: Value, binds: *Map[u32, MB], scope: Option[&Scope]) -> bool
+        p match
+            Sym(id) ->
+                if self.is_literal(m, id)
+                    return f match
+                        Sym(fid) -> self.same_binding(fid, scope, id, m.env.get())
+                        else false
+
+                if self.sym_name(self.strip_sym(id)) == "_" then return true
+
+                binds.put(id, One(f))
+                true
+            Pair(_) ->
+                val second = self.cdr(p)
+
+                if is_pair(second) && self.is_ellipsis(m, self.car(second))
+                    return self.pmatch_ellipsis(m, self.car(p), self.cdr(second), f, binds, scope)
+
+                if !is_pair(f) then return false
+
+                self.pmatch(m, self.car(p), self.car(f), binds, scope) && self.pmatch(m, self.cdr(p), self.cdr(f), binds, scope)
+            Nil -> f == Nil
+            Ref(h) ->
+                self.heap.obj(h) match
+                    Vec(items) ->
+                        val fi = self.vector_items(f) match
+                            Some(x) -> x
+                            None -> return false
+                        val pl = self.list_of(items.view())
+                        val fl = self.list_of(fi.view())
+
+                        self.pmatch(m, pl, fl, binds, scope)
+                    else self.equal(p, f)
+            else self.equal(p, f)
+    end pmatch
+
+    // `sub ... rest` against `f`: as many of `f`'s elements as `rest` leaves over go to `sub`.
+    private pmatch_ellipsis(*self, m: &Macro, sub: Value, rest: Value, f: Value, binds: *Map[u32, MB], scope: Option[&Scope]) -> bool
+        var need = 0
+        var r = rest
+
+        while is_pair(r)
+            need += 1
+            r = self.cdr(r)
+
+        var avail = 0
+        var x = f
+
+        while is_pair(x)
+            avail += 1
+            x = self.cdr(x)
+
+        if avail < need then return false
+
+        var vars: Buf[u32] = buf()
+
+        self.pattern_vars(m, sub, &vars)
+
+        var reps: Map[u32, Buf[MB]] = map()
+
+        for v in vars do reps.put(v, buf())
+
+        x = f
+
+        for _ in 0..<avail - need
+            var b: Map[u32, MB] = map()
+
+            if !self.pmatch(m, sub, self.car(x), &b, scope) then return false
+
+            for v in vars
+                val got = b.get(v).unwrap_or(One(Nil))
+
+                reps.get(v).unwrap_or(buf()).push(got)
+
+            x = self.cdr(x)
+
+        for v in vars do binds.put(v, Many(reps.get(v).unwrap_or(buf())))
+
+        self.pmatch(m, rest, x, binds, scope)
+    end pmatch_ellipsis
+
+    private pattern_vars(self, m: &Macro, p: Value, out: *Buf[u32])
+        p match
+            Sym(id) ->
+                if !self.is_literal(m, id) && !self.is_ellipsis(m, p) && self.sym_name(self.strip_sym(id)) != "_" then out.push(id)
+            Pair(_) ->
+                self.pattern_vars(m, self.car(p), out)
+                self.pattern_vars(m, self.cdr(p), out)
+            Ref(h) ->
+                self.heap.obj(h) match
+                    Vec(items) -> for it in items do self.pattern_vars(m, it, out)
+                    _ -> ()
+            else ()
+
+    private instantiate(*self, m: &Macro, t: Value, binds: *Map[u32, MB], renames: *Map[u32, u32], ell: bool) -> Result[Value, string]
+        t match
+            Sym(id) ->
+                binds.get(id) match
+                    Some(One(v)) -> return Ok(v)
+                    Some(Many(_)) -> return Err(s"syntax-rules: pattern variable '${self.sym_name(self.strip_sym(id))}' is used without its ellipsis")
+                    None -> ()
+
+                renames.get(id) match
+                    Some(a) -> Ok(Sym(a))
+                    None ->
+                        val a = self.alias_of(id, m.env.get())
+
+                        renames.put(id, a)
+                        Ok(Sym(a))
+            Pair(_) ->
+                // `(... template)`: the template with the ellipsis read as an ordinary symbol.
+                if ell && self.is_ellipsis(m, self.car(t)) && is_pair(self.cdr(t))
+                    return self.instantiate(m, self.car(self.cdr(t)), binds, renames, false)
+
+                val sub = self.car(t)
+                var rest = self.cdr(t)
+                var depth = 0
+
+                while ell && is_pair(rest) && self.is_ellipsis(m, self.car(rest))
+                    depth += 1
+                    rest = self.cdr(rest)
+
+                val tail = self.instantiate(m, rest, binds, renames, ell)?
+
+                if depth == 0
+                    val head = self.instantiate(m, sub, binds, renames, ell)?
+
+                    return Ok(self.cons(head, tail))
+
+                var items: Buf[Value] = buf()
+
+                self.instantiate_reps(m, sub, depth, binds, renames, &items)?
+                Ok(self.list_tail_of(items.view(), tail))
+            Ref(h) ->
+                self.heap.obj(h) match
+                    Vec(items) ->
+                        val l = self.instantiate(m, self.list_of(items.view()), binds, renames, ell)?
+                        val out = self.list_items(l).unwrap_or(buf())
+
+                        Ok(self.heap.alloc(Vec(out)))
+                    else Ok(t)
+            else Ok(t)
+    end instantiate
+
+    // `sub` followed by `depth` ellipses: one instance per repetition of the variables it uses.
+    private instantiate_reps(*self, m: &Macro, sub: Value, depth: int, binds: *Map[u32, MB], renames: *Map[u32, u32], out: *Buf[Value]) -> Result[unit, string]
+        var vars: Buf[u32] = buf()
+
+        self.template_vars(sub, binds, &vars)
+
+        var n: usize = 0
+        var any = false
+
+        for v in vars
+            binds.get(v) match
+                Some(Many(items)) ->
+                    if !any || items.len() > n then n = items.len()
+                    any = true
+                else ()
+
+        if !any then return Err("syntax-rules: an ellipsis follows a template with no pattern variable to repeat")
+
+        for i in 0..<n
+            var b = binds.copy()
+
+            for v in vars
+                binds.get(v) match
+                    Some(Many(items)) ->
+                        if i < items.len() then b.put(v, items[i]) else return Err("syntax-rules: pattern variables under one ellipsis matched different counts")
+                    else ()
+
+            if depth > 1
+                self.instantiate_reps(m, sub, depth - 1, &b, renames, out)?
+            else
+                out.push(self.instantiate(m, sub, &b, renames, true)?)
+
+        Ok(())
+    end instantiate_reps
+
+    private template_vars(self, t: Value, binds: *Map[u32, MB], out: *Buf[u32])
+        t match
+            Sym(id) ->
+                if binds.get(id).is_some() then out.push(id)
+            Pair(_) ->
+                self.template_vars(self.car(t), binds, out)
+                self.template_vars(self.cdr(t), binds, out)
+            Ref(h) ->
+                self.heap.obj(h) match
+                    Vec(items) -> for it in items do self.template_vars(it, binds, out)
+                    _ -> ()
+            else ()
+
+    // `v` with every alias replaced by the symbol it renames: what `quote` gives back.
+    strip(*self, v: Value) -> Value = v match
+        Sym(id) -> Sym(self.strip_sym(id))
+        Pair(h) ->
+            if !self.has_alias(v, 0) then return v
+
+            val a = self.strip(self.heap.cars[usize(h)])
+            val d = self.strip(self.heap.cdrs[usize(h)])
+
+            self.cons(a, d)
+        Ref(h) ->
+            self.heap.obj(h) match
+                Vec(items) ->
+                    if !self.has_alias(v, 0) then return v
+
+                    var out: Buf[Value] = buf()
+
+                    for it in items do out.push(self.strip(it))
+                    self.heap.alloc(Vec(out))
+                else v
+        else v
+
+    // Whether an alias occurs in `v` (bounded, so circular constants are left alone).
+    private has_alias(self, v: Value, depth: int) -> bool
+        if depth > 10_000 then return false
+
+        v match
+            Sym(id) -> self.syms[usize(id)].alias
+            Pair(h) -> self.has_alias(self.heap.cars[usize(h)], depth + 1) || self.has_alias(self.heap.cdrs[usize(h)], depth + 1)
+            Ref(h) ->
+                self.heap.obj(h) match
+                    Vec(items) ->
+                        for it in items
+                            if self.has_alias(it, depth + 1) then return true
+                        false
+                    else false
+            else false
+
+    vector_items(self, v: Value) -> Option[Buf[Value]] = v match
+        Ref(h) -> self.heap.obj(h) match
+            Vec(items) -> Some(items)
+            else None
+        else None
+end Interp
+
+// How many frames lie from `from` out to `to` (which encloses it, or is the global scope).
+private frames_between(from: Option[&Scope], to: Option[&Scope]) -> u32
+    var n: u32 = 0
+    var s = from
+
+    loop
+        val sc = s match
+            Some(sc) -> sc
+            None -> return n
+
+        to match
+            Some(t) -> if sc === t then return n
+            None -> ()
+
+        if sc.frame then n += 1
+
+        s = sc.parent

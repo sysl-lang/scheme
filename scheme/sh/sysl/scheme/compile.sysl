@@ -1,0 +1,718 @@
+module sh.sysl.scheme
+
+// The compiler: a datum, with its macros expanded, to a tree of `Node`s the machine runs.
+//
+// Variables are resolved here, once: a local becomes its frame depth and slot, a global its cell. A
+// body's internal definitions are scanned out first (expanding macro uses until each form's head is
+// known) and become slots of the body's own frame, initialised in order — `letrec*` semantics, as
+// R7RS § 5.3.2 asks. `let` is a frame made without a closure; named `let` is the `letrec` it means.
+//
+// The node tree is plain counted sysl data with no cycles: the cycles a program makes live in the
+// interpreter's heap, never here.
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fs.read_bytes
+
+enum Node
+    NConst(v: Value)
+    NLocal(depth: u32, idx: u32)
+    NGlobal(cell: u32)
+    NSetLocal(depth: u32, idx: u32, e: &Node)
+    NSetGlobal(cell: u32, e: &Node)
+    NDefine(cell: u32, e: &Node)
+    NIf(c: &Node, t: &Node, e: &Node)
+    NLambda(lam: &Lambda)
+    NSeq(body: Buf[&Node])
+    NCall(f: &Node, args: Buf[&Node])
+    // A frame made for `lam`'s body from `args`, evaluated in the current one: `let` without a
+    // closure.
+    NLet(lam: &Lambda, args: Buf[&Node])
+    NAnd(es: Buf[&Node])
+    NOr(es: Buf[&Node])
+end Node
+
+// The special forms.
+val SP_QUOTE: u32 = 0
+val SP_QUASI: u32 = 1
+val SP_LAMBDA: u32 = 2
+val SP_DEFINE: u32 = 3
+val SP_SET: u32 = 4
+val SP_IF: u32 = 5
+val SP_BEGIN: u32 = 6
+val SP_LET: u32 = 7
+val SP_LETREC: u32 = 8
+val SP_LETREC_STAR: u32 = 9
+val SP_DEFINE_SYNTAX: u32 = 10
+val SP_LET_SYNTAX: u32 = 11
+val SP_LETREC_SYNTAX: u32 = 12
+val SP_SYNTAX_RULES: u32 = 13
+val SP_COND: u32 = 14
+val SP_AND: u32 = 15
+val SP_OR: u32 = 16
+val SP_DEFINE_RECORD: u32 = 17
+val SP_INCLUDE: u32 = 18
+
+val SPECIAL_NAMES: [19]string = ["quote", "quasiquote", "lambda", "define", "set!", "if", "begin", "let", "letrec", "letrec*",
+    "define-syntax", "let-syntax", "letrec-syntax", "syntax-rules", "cond", "and", "or", "define-record-type", "include"]
+
+// A body form once its head is known: an expression, or a definition of `slot`.
+private struct BodyItem
+    slot: u32
+    is_def: bool
+    form: Value
+
+private val MAX_DEPTH: u32 = 10_000
+
+impl Interp
+    // The node for the top-level form `x`.
+    compile_top(*self, x: Value) -> Result[&Node, string]
+        self.depth = 0
+        self.compile(x, None, true)
+
+    private constant(*self, v: Value) -> &Node
+        self.root(v)
+        NConst(v)
+
+    // The node for `x` in `scope`; `top` where a definition makes a global.
+    compile(*self, x: Value, scope: Option[&Scope], top: bool) -> Result[&Node, string]
+        self.depth += 1
+
+        if self.depth > MAX_DEPTH then return Err("the expansion nests too deeply")
+
+        defer self.depth -= 1
+
+        x match
+            Sym(id) -> self.compile_ref(id, scope)
+            Pair(_) -> self.compile_pair(x, scope, top)
+            Nil -> Err("an empty combination '()' is not an expression")
+            else Ok(self.constant(x))
+
+    private compile_ref(*self, id: u32, scope: Option[&Scope]) -> Result[&Node, string]
+        self.lookup(id, scope) match
+            BLocal(d, i) -> Ok(NLocal(d, i))
+            BGlobal(g) -> Ok(NGlobal(self.cell(self.strip_sym(g))))
+            BMacro(_) | BSpecial(_) -> Err(s"syntax keyword '${self.sym_name(self.strip_sym(id))}' used as a variable")
+
+    private compile_pair(*self, x: Value, scope: Option[&Scope], top: bool) -> Result[&Node, string]
+        val head = self.car(x)
+
+        head match
+            Sym(id) ->
+                self.lookup(id, scope) match
+                    BSpecial(k) -> return self.compile_special(k, x, scope, top)
+                    BMacro(m) ->
+                        val e = self.expand(m, x, scope)?
+
+                        return self.compile(e, scope, top)
+                    else ()
+            else ()
+
+        val f = self.compile(head, scope, false)?
+        var args: Buf[&Node] = buf()
+        var a = self.cdr(x)
+
+        while is_pair(a)
+            args.push(self.compile(self.car(a), scope, false)?)
+            a = self.cdr(a)
+
+        if a != Nil then return Err(s"a call is a proper list: ${self.show(self.strip(x), true)}")
+
+        // `((lambda (v ...) body ...) e ...)`: a frame with no closure.
+        f match
+            NLambda(lam) ->
+                if !lam.rest && usize(lam.nreq) == args.len() then return Ok(NLet(lam, args))
+            _ -> ()
+
+        Ok(NCall(f, args))
+    end compile_pair
+
+    private forms(self, x: Value, what: string) -> Result[Buf[Value], string]
+        self.list_items(x) match
+            Some(b) -> Ok(b)
+            None -> Err(s"$what: bad syntax")
+
+    private compile_special(*self, k: u32, x: Value, scope: Option[&Scope], top: bool) -> Result[&Node, string]
+        val parts = self.forms(x, SPECIAL_NAMES[k])?
+        val n = parts.len()
+
+        if k == SP_QUOTE
+            if n != 2 then return Err("quote: bad syntax")
+            return Ok(self.constant(self.strip(parts[1])))
+
+        if k == SP_QUASI
+            if n != 2 then return Err("quasiquote: bad syntax")
+            return self.quasi(parts[1], 1, scope)
+
+        if k == SP_LAMBDA
+            if n < 3 then return Err("lambda: no body")
+            return Ok(NLambda(self.compile_lambda(NONE, parts[1], self.cdr(self.cdr(x)), scope)?))
+
+        if k == SP_DEFINE then return self.compile_define(x, scope, top)
+
+        if k == SP_SET
+            if n != 3 then return Err("set!: bad syntax")
+
+            val id = parts[1] match
+                Sym(id) -> id
+                else return Err("set!: not a variable")
+            val e = self.compile(parts[2], scope, false)?
+
+            return self.lookup(id, scope) match
+                BLocal(d, i) -> Ok(NSetLocal(d, i, e))
+                BGlobal(g) -> Ok(NSetGlobal(self.cell(self.strip_sym(g)), e))
+                else Err(s"set!: '${self.sym_name(self.strip_sym(id))}' is a syntax keyword")
+
+        if k == SP_IF
+            if n != 3 && n != 4 then return Err("if: bad syntax")
+
+            val c = self.compile(parts[1], scope, false)?
+            val t = self.compile(parts[2], scope, false)?
+            val e: &Node = if n == 4 then self.compile(parts[3], scope, false)? else NConst(Unspec)
+
+            return Ok(NIf(c, t, e))
+
+        if k == SP_BEGIN
+            if n == 1 then return Ok(NConst(Unspec))
+
+            var body: Buf[&Node] = buf()
+
+            for i in 1..<n do body.push(self.compile(parts[i], scope, top)?)
+
+            return Ok(if body.len() == 1 then body[0] else NSeq(body))
+
+        if k == SP_LET then return self.compile_let(x, parts, scope)
+
+        if k == SP_LETREC || k == SP_LETREC_STAR
+            if n < 3 then return Err("letrec: bad syntax")
+
+            // A frame for the variables, then the inits as its first definitions.
+            val inner = new_scope(scope, true)
+            val binds = self.forms(parts[1], "letrec")?
+            var body: Buf[&Node] = buf()
+
+            for b in binds
+                val bp = self.forms(b, "letrec")?
+
+                if bp.len() != 2 then return Err("letrec: a binding is (name init)")
+
+                bp[0] match
+                    Sym(id) -> inner.names.push(id)
+                    else return Err("letrec: a binding is (name init)")
+
+            for i in 0..<binds.len()
+                val init = self.car(self.cdr(binds[i]))
+
+                body.push(NSetLocal(0, u32(i), self.compile_value(init, inner.names[i], Some(inner))?))
+
+            val rest = self.compile_body(self.cdr(self.cdr(x)), inner)?
+
+            body.push(rest)
+
+            val lam: &Lambda = Lambda(NONE, 0, false, u32(inner.names.len()), NSeq(body))
+
+            return Ok(NLet(lam, buf()))
+
+        if k == SP_DEFINE_SYNTAX
+            if n != 3 then return Err("define-syntax: bad syntax")
+
+            val id = parts[1] match
+                Sym(id) -> id
+                else return Err("define-syntax: not an identifier")
+            val m = self.transformer(parts[2], scope)?
+
+            scope match
+                Some(s) -> s.macros.put(id, m)
+                None ->
+                    val g = self.strip_sym(id)
+
+                    self.specials.remove(g)
+                    self.macros.put(g, m)
+
+            return Ok(NConst(Unspec))
+
+        if k == SP_LET_SYNTAX || k == SP_LETREC_SYNTAX
+            if n < 2 then return Err("let-syntax: bad syntax")
+
+            val inner = new_scope(scope, false)
+            val def_env = if k == SP_LETREC_SYNTAX then Some(inner) else scope
+
+            for b in self.forms(parts[1], "let-syntax")?
+                val bp = self.forms(b, "let-syntax")?
+
+                if bp.len() != 2 then return Err("let-syntax: a binding is (keyword transformer)")
+
+                val id = bp[0] match
+                    Sym(id) -> id
+                    else return Err("let-syntax: a binding is (keyword transformer)")
+
+                inner.macros.put(id, self.transformer(bp[1], def_env)?)
+
+            if top
+                var body: Buf[&Node] = buf()
+
+                for i in 2..<n do body.push(self.compile(parts[i], Some(inner), true)?)
+
+                return Ok(if body.is_empty() then NConst(Unspec) elif body.len() == 1 then body[0] else NSeq(body))
+
+            val frame = new_scope(Some(inner), true)
+            val b = self.compile_body(self.cdr(self.cdr(x)), frame)?
+            val lam: &Lambda = Lambda(NONE, 0, false, u32(frame.names.len()), b)
+
+            return Ok(NLet(lam, buf()))
+
+        if k == SP_SYNTAX_RULES then return Err("syntax-rules outside a syntax definition")
+
+        if k == SP_COND then return self.compile_cond(self.cdr(x), scope)
+
+        if k == SP_AND || k == SP_OR
+            if n == 1 then return Ok(NConst(Bool(k == SP_AND)))
+            if n == 2 then return self.compile(parts[1], scope, false)
+
+            var es: Buf[&Node] = buf()
+
+            for i in 1..<n do es.push(self.compile(parts[i], scope, false)?)
+
+            return Ok(if k == SP_AND then NAnd(es) else NOr(es))
+
+        if k == SP_DEFINE_RECORD then return self.compile(self.record_definitions(x)?, scope, top)
+
+        if k == SP_INCLUDE
+            var forms: Buf[Value] = buf()
+
+            forms.push(self.galias("begin"))
+
+            for i in 1..<n
+                val path = self.str_text(parts[i]) match
+                    Some(p) -> p
+                    None -> return Err("include: a file name is a string")
+
+                for f in self.read_file_forms(path)? do forms.push(f)
+
+            return self.compile(self.list_of(forms.view()), scope, top)
+
+        Err("unknown special form")
+    end compile_special
+
+    // A transformer spec: `(syntax-rules ...)`, or the name of a macro already defined.
+    private transformer(*self, spec: Value, scope: Option[&Scope]) -> Result[&Macro, string]
+        self.car(spec) match
+            Sym(id) ->
+                self.lookup(id, scope) match
+                    BSpecial(k) -> if k == SP_SYNTAX_RULES then return self.make_macro(spec, scope)
+                    _ -> ()
+            else ()
+
+        spec match
+            Sym(id) ->
+                self.lookup(id, scope) match
+                    BMacro(m) -> return Ok(m)
+                    else ()
+            else ()
+
+        Err("a transformer is (syntax-rules ...)")
+
+    // The value of a definition or binding of `name`: a `lambda` takes the name, for printing.
+    private compile_value(*self, e: Value, name: u32, scope: Option[&Scope]) -> Result[&Node, string]
+        if is_pair(e)
+            self.car(e) match
+                Sym(id) ->
+                    self.lookup(id, scope) match
+                        BSpecial(k) ->
+                            if k == SP_LAMBDA && is_pair(self.cdr(e)) && is_pair(self.cdr(self.cdr(e)))
+                                val lam = self.compile_lambda(self.strip_sym(name), self.car(self.cdr(e)), self.cdr(self.cdr(e)), scope)?
+
+                                return Ok(NLambda(lam))
+                        else ()
+                else ()
+
+        self.compile(e, scope, false)
+
+    // `(define name e)`, `(define (name . formals) body ...)` (curried too), at the top level.
+    private compile_define(*self, x: Value, scope: Option[&Scope], top: bool) -> Result[&Node, string]
+        val (id, value) = self.definition(x)?
+
+        if !top then return Err(s"define: '${self.sym_name(self.strip_sym(id))}' is defined where only an expression may be")
+
+        val cell = self.cell(self.strip_sym(id))
+        val e = self.compile_value(value, id, scope)?
+
+        Ok(NDefine(cell, e))
+
+    // The name a definition defines and the expression of its value.
+    private definition(*self, x: Value) -> Result[(u32, Value), string]
+        var target = self.car(self.cdr(x))
+        var value = Unspec
+        val rest = self.cdr(self.cdr(x))
+
+        if rest != Nil then value = self.car(rest)
+
+        if rest != Nil && self.cdr(rest) != Nil && !is_pair(target) then return Err("define: bad syntax")
+
+        // `(define ((f a) b) ...)` is `(define (f a) (lambda (b) ...))`.
+        var body = rest
+
+        while is_pair(target)
+            val formals = self.cdr(target)
+            val lam = self.cons(self.galias("lambda"), self.cons(formals, body))
+
+            body = self.cons(lam, Nil)
+            target = self.car(target)
+            value = lam
+
+        target match
+            Sym(id) -> Ok((id, value))
+            else Err("define: not a name")
+
+    // A `lambda` named `name` (or `NONE`), with `formals` and the forms `body`.
+    compile_lambda(*self, name: u32, formals: Value, body: Value, scope: Option[&Scope]) -> Result[&Lambda, string]
+        val inner = new_scope(scope, true)
+        var f = formals
+        var nreq: u32 = 0
+
+        while is_pair(f)
+            self.car(f) match
+                Sym(id) -> inner.names.push(id)
+                else return Err("lambda: a parameter is not an identifier")
+
+            nreq += 1
+            f = self.cdr(f)
+
+        var rest = false
+
+        f match
+            Sym(id) ->
+                inner.names.push(id)
+                rest = true
+            Nil -> ()
+            else return Err("lambda: bad parameter list")
+
+        val b = self.compile_body(body, inner)?
+
+        Ok(Lambda(name, nreq, rest, u32(inner.names.len()), b))
+
+    // A body: its definitions scanned out as slots of `frame`, then everything in order.
+    compile_body(*self, body: Value, frame: &Scope) -> Result[&Node, string]
+        var queue = self.forms(body, "body")?
+        var items: Buf[BodyItem] = buf()
+        var qi: usize = 0
+        val scope = Some(frame)
+
+        while qi < queue.len()
+            var f = queue[qi]
+
+            qi += 1
+
+            // Expand the head until it is known.
+            loop
+                if !is_pair(f) then break
+
+                val id = self.car(f) match
+                    Sym(id) -> id
+                    else break
+
+                self.lookup(id, scope) match
+                    BMacro(m) -> f = self.expand(m, f, scope)?
+                    BSpecial(k) ->
+                        if k == SP_BEGIN
+                            // Spliced in place.
+                            var spliced: Buf[Value] = buf()
+
+                            for j in 0..<qi do spliced.push(queue[j])
+                            for g in self.forms(self.cdr(f), "begin")? do spliced.push(g)
+                            for j in qi..<queue.len() do spliced.push(queue[j])
+
+                            queue = spliced
+                            f = Undef
+                            break
+
+                        if k == SP_DEFINE
+                            val (name, value) = self.definition(f)?
+
+                            frame.names.push(name)
+                            items.push(BodyItem(u32(frame.names.len() - 1), true, value))
+                            f = Undef
+                            break
+
+                        if k == SP_DEFINE_SYNTAX
+                            self.compile(f, scope, false)?
+                            f = Undef
+                            break
+
+                        if k == SP_DEFINE_RECORD
+                            f = self.record_definitions(f)?
+                            continue
+
+                        break
+                    else break
+
+            if f != Undef then items.push(BodyItem(NONE, false, f))
+
+        if items.is_empty() then return Err("a body has no expression")
+
+        var out: Buf[&Node] = buf()
+
+        for it in items
+            if it.is_def
+                out.push(NSetLocal(0, it.slot, self.compile_value(it.form, frame.names[usize(it.slot)], scope)?))
+            else
+                out.push(self.compile(it.form, scope, false)?)
+
+        if items[items.len() - 1].is_def then out.push(NConst(Unspec))
+
+        Ok(if out.len() == 1 then out[0] else NSeq(out))
+    end compile_body
+
+    // `(let ((v e) ...) body ...)` and `(let name ((v e) ...) body ...)`.
+    private compile_let(*self, x: Value, parts: Buf[Value], scope: Option[&Scope]) -> Result[&Node, string]
+        if parts.len() < 3 then return Err("let: bad syntax")
+
+        parts[1] match
+            Sym(_) ->
+                // Named: `((letrec ((name (lambda (v ...) body ...))) name) e ...)`.
+                val binds = self.forms(parts[2], "let")?
+                var vars: Buf[Value] = buf()
+                var inits: Buf[Value] = buf()
+
+                for b in binds
+                    val bp = self.forms(b, "let")?
+
+                    if bp.len() != 2 then return Err("let: a binding is (name init)")
+
+                    vars.push(bp[0])
+                    inits.push(bp[1])
+
+                val body = self.cdr(self.cdr(self.cdr(x)))
+                val lam = self.cons(self.galias("lambda"), self.cons(self.list_of(vars.view()), body))
+                val bind = self.list_of([parts[1], lam])
+                val lr = self.list_of([self.galias("letrec"), self.list_of([bind]), parts[1]])
+
+                return self.compile(self.cons(lr, self.list_of(inits.view())), scope, false)
+            else ()
+
+        val binds = self.forms(parts[1], "let")?
+        val inner = new_scope(scope, true)
+        var args: Buf[&Node] = buf()
+
+        for b in binds
+            val bp = self.forms(b, "let")?
+
+            if bp.len() != 2 then return Err("let: a binding is (name init)")
+
+            val id = bp[0] match
+                Sym(id) -> id
+                else return Err("let: a binding is (name init)")
+
+            args.push(self.compile_value(bp[1], id, scope)?)
+            inner.names.push(id)
+
+        val body = self.compile_body(self.cdr(self.cdr(x)), inner)?
+        val lam: &Lambda = Lambda(NONE, u32(args.len()), false, u32(inner.names.len()), body)
+
+        Ok(NLet(lam, args))
+    end compile_let
+
+    // `cond`, its clauses `cs`.
+    private compile_cond(*self, cs: Value, scope: Option[&Scope]) -> Result[&Node, string]
+        if cs == Nil then return Ok(NConst(Unspec))
+
+        val clause = self.car(cs)
+        val parts = self.forms(clause, "cond")?
+
+        if parts.is_empty() then return Err("cond: an empty clause")
+
+        if self.is_keyword(parts[0], "else", scope)
+            return self.compile(self.cons(self.galias("begin"), self.cdr(clause)), scope, false)
+
+        if parts.len() == 1
+            val t = self.compile(parts[0], scope, false)?
+            val rest = self.compile_cond(self.cdr(cs), scope)?
+            var es: Buf[&Node] = buf()
+
+            es.push(t)
+            es.push(rest)
+            return Ok(NOr(es))
+
+        if parts.len() == 3 && self.is_keyword(parts[1], "=>", scope)
+            // `(let ((t test)) (if t (f t) rest))`, the remaining clauses compiled inside the frame
+            // the temporary lives in.
+            val tmp = self.alias_of(self.sym("t"), None)
+            val inner = new_scope(scope, true)
+
+            inner.names.push(tmp)
+
+            val test = self.compile(parts[0], scope, false)?
+            val f = self.compile(parts[2], Some(inner), false)?
+            var call_args: Buf[&Node] = buf()
+
+            call_args.push(NLocal(0, 0))
+
+            val rest_in = self.compile_cond(self.cdr(cs), Some(inner))?
+            val body = NIf(NLocal(0, 0), NCall(f, call_args), rest_in)
+            var args: Buf[&Node] = buf()
+
+            args.push(test)
+
+            val lam: &Lambda = Lambda(NONE, 1, false, 1, body)
+
+            return Ok(NLet(lam, args))
+
+        val test = self.compile(parts[0], scope, false)?
+        val conseq = self.compile(self.cons(self.galias("begin"), self.cdr(clause)), scope, false)?
+        val rest = self.compile_cond(self.cdr(cs), scope)?
+
+        Ok(NIf(test, conseq, rest))
+    end compile_cond
+
+    // `(quasiquote x)` at nesting `depth`.
+    private quasi(*self, x: Value, depth: int, scope: Option[&Scope]) -> Result[&Node, string]
+        if !self.has_unquote(x, depth) then return Ok(self.constant(self.strip(x)))
+
+        x match
+            Pair(_) ->
+                val head = self.car(x)
+
+                if self.is_keyword(head, "unquote", scope) && is_pair(self.cdr(x))
+                    if depth == 1 then return self.compile(self.car(self.cdr(x)), scope, false)
+
+                    return self.qq_list(self.intern("unquote"), self.quasi(self.car(self.cdr(x)), depth - 1, scope)?)
+
+                if self.is_keyword(head, "quasiquote", scope) && is_pair(self.cdr(x))
+                    return self.qq_list(self.intern("quasiquote"), self.quasi(self.car(self.cdr(x)), depth + 1, scope)?)
+
+                if self.is_keyword(head, "unquote-splicing", scope) && is_pair(self.cdr(x)) && depth > 1
+                    return self.qq_list(self.intern("unquote-splicing"), self.quasi(self.car(self.cdr(x)), depth - 1, scope)?)
+
+                if is_pair(head) && self.is_keyword(self.car(head), "unquote-splicing", scope) && depth == 1
+                    val spliced = self.compile(self.car(self.cdr(head)), scope, false)?
+                    val rest = self.quasi(self.cdr(x), depth, scope)?
+
+                    return Ok(self.prim_call("append", [spliced, rest]))
+
+                val a = self.quasi(head, depth, scope)?
+                val d = self.quasi(self.cdr(x), depth, scope)?
+
+                Ok(self.prim_call("cons", [a, d]))
+            Ref(_) ->
+                val items = self.vector_items(x).unwrap_or(buf())
+                val l = self.quasi(self.list_of(items.view()), depth, scope)?
+
+                Ok(self.prim_call("list->vector", [l]))
+            else Ok(self.constant(self.strip(x)))
+    end quasi
+
+    private qq_list(*self, head: Value, x: &Node) -> Result[&Node, string]
+        val tail = self.prim_call("cons", [x, NConst(Nil)])
+
+        Ok(self.prim_call("cons", [NConst(head), tail]))
+
+    // Whether `x` has an `unquote` or `unquote-splicing` that belongs to the quasiquote at `depth`.
+    private has_unquote(self, x: Value, depth: int) -> bool
+        x match
+            Pair(_) ->
+                self.car(x) match
+                    Sym(id) ->
+                        val name = self.sym_name(self.strip_sym(id))
+
+                        if name == "unquote" || name == "unquote-splicing" then return true
+                        if name == "quasiquote" then return self.has_unquote(self.cdr(x), depth + 1)
+                    _ -> ()
+
+                self.has_unquote(self.car(x), depth) || self.has_unquote(self.cdr(x), depth)
+            Ref(_) ->
+                self.vector_items(x) match
+                    Some(items) ->
+                        for it in items
+                            if self.has_unquote(it, depth) then return true
+                        false
+                    None -> false
+            else false
+
+    // A call of the primitive `name` (whatever the program has bound the name to).
+    private prim_call(self, name: string, args: []const &Node) -> &Node
+        var a: Buf[&Node] = buf()
+
+        for x in args do a.push(x)
+        NCall(NConst(Prim(self.prim_id(name))), a)
+
+    // A symbol that means the global `name` wherever it is placed.
+    galias(*self, name: string) -> Value = Sym(self.alias_of(self.sym(name), None))
+
+    // `(define-record-type name (ctor field ...) pred (field accessor [modifier]) ...)` as the
+    // definitions it makes.
+    private record_definitions(*self, x: Value) -> Result[Value, string]
+        val parts = self.forms(x, "define-record-type")?
+
+        if parts.len() < 3 then return Err("define-record-type: bad syntax")
+
+        val type_name = parts[1]
+        var fields: Buf[Value] = buf()
+
+        for i in 4..<parts.len()
+            val fp = self.forms(parts[i], "define-record-type")?
+
+            if fp.is_empty() then return Err("define-record-type: a field is (name accessor [modifier])")
+
+            fields.push(self.strip(fp[0]))
+
+        val def = self.galias("define")
+        val quote = self.galias("quote")
+        var out: Buf[Value] = buf()
+
+        out.push(self.galias("begin"))
+
+        val tname = type_name match
+            Pair(_) -> self.car(type_name)
+            else type_name
+        val qname = self.list_of([quote, self.strip(tname)])
+        val qfields = self.list_of([quote, self.list_of(fields.view())])
+
+        out.push(self.list_of([def, tname, self.list_of([Prim(self.prim_id("%make-rtd")), qname, qfields])]))
+
+        // The constructor: `(ctor field ...)`, a bare name for every field, or `#f` for none.
+        parts[2] match
+            Pair(_) ->
+                val cp = self.forms(parts[2], "define-record-type")?
+                var cf: Buf[Value] = buf()
+
+                for i in 1..<cp.len() do cf.push(self.strip(cp[i]))
+
+                val q = self.list_of([quote, self.list_of(cf.view())])
+
+                out.push(self.list_of([def, cp[0], self.list_of([Prim(self.prim_id("%rtd-proc")), tname, Fix(long(RP_MAKE)), q])]))
+            Sym(_) ->
+                val q = self.list_of([quote, self.list_of(fields.view())])
+
+                out.push(self.list_of([def, parts[2], self.list_of([Prim(self.prim_id("%rtd-proc")), tname, Fix(long(RP_MAKE)), q])]))
+            else ()
+
+        parts[3] match
+            Sym(_) -> out.push(self.list_of([def, parts[3], self.list_of([Prim(self.prim_id("%rtd-proc")), tname, Fix(long(RP_TEST)), Bool(false)])]))
+            else ()
+
+        for i in 4..<parts.len()
+            val fp = self.forms(parts[i], "define-record-type")?
+            val qf = self.list_of([quote, self.strip(fp[0])])
+
+            if fp.len() >= 2
+                out.push(self.list_of([def, fp[1], self.list_of([Prim(self.prim_id("%rtd-proc")), tname, Fix(long(RP_GET)), qf])]))
+
+            if fp.len() >= 3
+                out.push(self.list_of([def, fp[2], self.list_of([Prim(self.prim_id("%rtd-proc")), tname, Fix(long(RP_SET)), qf])]))
+
+        Ok(self.list_of(out.view()))
+    end record_definitions
+
+    // Every datum in the file at `path`.
+    read_file_forms(*self, path: string) -> Result[Buf[Value], string]
+        val bytes = read_bytes(path) match
+            Ok(b) -> b
+            Err(e) -> return Err(s"cannot read '$path': $e")
+        var r = reader_of(code_points(bytes.view()))
+        var out: Buf[Value] = buf()
+
+        loop
+            self.read_datum(&r)? match
+                Some(d) -> out.push(d)
+                None -> return Ok(out)
+end Interp
