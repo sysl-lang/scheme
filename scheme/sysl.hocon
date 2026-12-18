@@ -6,8 +6,8 @@
 
 package {
   name    = "scheme"
-  version = "0.1.0"
-  sysl    = "0.15.0"
+  version = "0.1.1"
+  sysl    = "0.21.0"
 }
 
 optimization = "2"
